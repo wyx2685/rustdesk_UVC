@@ -1819,6 +1819,39 @@ pub fn local_uvc_list() -> String {
     }
 }
 
+/// Enumerate supported UVC capture modes for a selected local device.
+pub fn local_uvc_formats(index: usize) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        match scrap::camera::Cameras::get_camera_formats(index) {
+            Ok(formats) => {
+                let values: Vec<_> = formats
+                    .into_iter()
+                    .map(|format| {
+                        json!({
+                            "width": format.width(),
+                            "height": format.height(),
+                            "fps": format.frame_rate(),
+                            "pixel_format": format.format().to_string(),
+                        })
+                    })
+                    .collect();
+                serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_owned())
+            }
+            Err(e) => {
+                log::warn!("Failed to enumerate UVC formats for device {index}: {e}");
+                "[]".to_owned()
+            }
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = index;
+        "[]".to_owned()
+    }
+}
+
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn stop_local_uvc_capture() {
     let capture = LOCAL_UVC_CAPTURE.lock().unwrap().take();
@@ -1832,8 +1865,11 @@ fn stop_local_uvc_capture() {
     }
 }
 
-/// Start local UVC capture and push frames directly into a Flutter RGBA texture.
-pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
+fn local_uvc_start_inner(
+    index: usize,
+    texture_ptr: usize,
+    requested_format: Option<(u32, u32, u32, String)>,
+) -> ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use scrap::TraitPixelBuffer;
@@ -1861,7 +1897,19 @@ pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
         let thread = std::thread::Builder::new()
             .name("local-uvc-capture".to_owned())
             .spawn(move || {
-                let mut capturer = match scrap::camera::Cameras::get_capturer(index) {
+                let mut capturer = match requested_format {
+                    Some((width, height, fps, pixel_format)) => {
+                        scrap::camera::Cameras::get_capturer_with_format(
+                            index,
+                            width,
+                            height,
+                            fps,
+                            &pixel_format,
+                        )
+                    }
+                    None => scrap::camera::Cameras::get_capturer(index),
+                };
+                let mut capturer = match capturer {
                     Ok(capturer) => capturer,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.to_string()));
@@ -1959,9 +2007,30 @@ pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (index, texture_ptr);
+        let _ = (index, texture_ptr, requested_format);
         bail!("Local UVC preview is only supported on desktop");
     }
+}
+
+/// Start local UVC capture using the backend's default mode.
+pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
+    local_uvc_start_inner(index, texture_ptr, None)
+}
+
+/// Start local UVC capture using an explicitly selected resolution, frame rate and pixel format.
+pub fn local_uvc_start_with_format(
+    index: usize,
+    width: u32,
+    height: u32,
+    fps: u32,
+    pixel_format: String,
+    texture_ptr: usize,
+) -> ResultType<()> {
+    local_uvc_start_inner(
+        index,
+        texture_ptr,
+        Some((width, height, fps, pixel_format)),
+    )
 }
 
 /// Return the number of local UVC frames submitted since capture started.

@@ -33,6 +33,32 @@ class LocalUvcDevice {
   String toString() => '$name (${width}x$height)';
 }
 
+class LocalUvcFormat {
+  const LocalUvcFormat({
+    required this.width,
+    required this.height,
+    required this.fps,
+    required this.pixelFormat,
+  });
+
+  final int width;
+  final int height;
+  final int fps;
+  final String pixelFormat;
+
+  String get key => '${width}x${height}@${fps}/$pixelFormat';
+  String get label => '${width}×${height} · $fps FPS · $pixelFormat';
+
+  factory LocalUvcFormat.fromJson(Map<String, dynamic> json) {
+    return LocalUvcFormat(
+      width: json['width'] as int,
+      height: json['height'] as int,
+      fps: json['fps'] as int,
+      pixelFormat: json['pixel_format'] as String? ?? 'Unknown',
+    );
+  }
+}
+
 class LocalUvcPreviewModel extends ChangeNotifier {
   LocalUvcPreviewModel({
     this.onEnterUvcMode,
@@ -47,7 +73,10 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   final TextureRgbaRenderer _renderer = TextureRgbaRenderer();
 
   List<LocalUvcDevice> devices = [];
+  List<LocalUvcFormat> formats = [];
   LocalUvcDevice? selectedDevice;
+  LocalUvcFormat? selectedFormat;
+  bool isLoadingFormats = false;
   int textureId = -1;
   int _textureKey = -1;
   bool isActive = false;
@@ -59,6 +88,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
 
   Future<void> refresh() async {
     if (_disposed) return;
+    final previousIndex = selectedDevice?.index;
+    final previousFormatKey = selectedFormat?.key;
     try {
       final raw = await bind.localUvcList();
       final values = jsonDecode(raw) as List<dynamic>;
@@ -70,14 +101,142 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       debugPrint('Failed to enumerate local UVC devices: $e');
       devices = [];
     }
+    if (_disposed) return;
+
+    LocalUvcDevice? nextDevice;
+    for (final device in devices) {
+      if (device.index == previousIndex) {
+        nextDevice = device;
+        break;
+      }
+    }
+    nextDevice ??= devices.isEmpty ? null : devices.first;
+
+    if (nextDevice == null) {
+      if (isActive) await _stopCapture(exitUvcMode: true);
+      selectedDevice = null;
+      selectedFormat = null;
+      formats = [];
+      if (!_disposed) notifyListeners();
+      return;
+    }
+
+    final sameDevice = previousIndex == nextDevice.index;
+    selectedDevice = nextDevice;
+    try {
+      await _loadFormats(
+        nextDevice,
+        preserveKey: sameDevice ? previousFormatKey : null,
+      );
+    } catch (e) {
+      debugPrint('Failed to enumerate UVC modes: $e');
+    }
+    if (!sameDevice && isActive && selectedFormat != null) {
+      await start(nextDevice, format: selectedFormat);
+    }
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> start(LocalUvcDevice device) async {
+  Future<void> _loadFormats(
+    LocalUvcDevice device, {
+    String? preserveKey,
+  }) async {
+    isLoadingFormats = true;
+    if (!_disposed) notifyListeners();
+    try {
+      final raw = await bind.localUvcFormats(index: device.index);
+      final values = jsonDecode(raw) as List<dynamic>;
+      formats = values
+          .map((value) =>
+              LocalUvcFormat.fromJson(value as Map<String, dynamic>))
+          .toList(growable: false);
+      LocalUvcFormat? preferred;
+      if (preserveKey != null) {
+        for (final format in formats) {
+          if (format.key == preserveKey) {
+            preferred = format;
+            break;
+          }
+        }
+      }
+      selectedFormat = preferred ?? _choosePreferredFormat(formats);
+    } finally {
+      isLoadingFormats = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  LocalUvcFormat? _choosePreferredFormat(List<LocalUvcFormat> available) {
+    if (available.isEmpty) return null;
+    final sorted = List<LocalUvcFormat>.of(available);
+    int rank(LocalUvcFormat format) {
+      if (format.width == 1920 &&
+          format.height == 1080 &&
+          format.fps == 60) {
+        return 0;
+      }
+      if (format.width == 1920 && format.height == 1080) return 1;
+      if (format.width <= 1920 &&
+          format.height <= 1080 &&
+          format.fps >= 60) {
+        return 2;
+      }
+      if (format.width <= 1920 && format.height <= 1080) return 3;
+      return 4;
+    }
+
+    sorted.sort((a, b) {
+      var result = rank(a).compareTo(rank(b));
+      if (result != 0) return result;
+      result = b.fps.compareTo(a.fps);
+      if (result != 0) return result;
+      result = (b.width * b.height).compareTo(a.width * a.height);
+      if (result != 0) return result;
+      return (a.pixelFormat == 'MJPEG' ? 0 : 1)
+          .compareTo(b.pixelFormat == 'MJPEG' ? 0 : 1);
+    });
+    return sorted.first;
+  }
+
+  Future<void> selectDevice(LocalUvcDevice device) async {
+    if (_disposed) return;
+    final sameDevice = selectedDevice?.index == device.index;
+    if (sameDevice && formats.isNotEmpty) return;
+    final wasActive = isActive;
+    final previousFormatKey = sameDevice ? selectedFormat?.key : null;
+    selectedDevice = device;
+    selectedFormat = null;
+    formats = [];
+    notifyListeners();
+    await _loadFormats(device, preserveKey: previousFormatKey);
+    if (wasActive && selectedFormat != null) {
+      await start(device, format: selectedFormat);
+    }
+  }
+
+  Future<void> selectFormat(LocalUvcFormat format) async {
+    if (_disposed) return;
+    selectedFormat = format;
+    notifyListeners();
+    final device = selectedDevice;
+    if (isActive && device != null) {
+      await start(device, format: format);
+    }
+  }
+
+  Future<void> start(
+    LocalUvcDevice device, {
+    LocalUvcFormat? format,
+  }) async {
     if (_disposed) throw StateError('UVC preview has already been disposed');
 
-    // Keep the remote quality override in place when switching between local
-    // capture devices; only enter UVC mode once for the whole preview session.
+    final chosenFormat = format ??
+        (selectedDevice?.index == device.index ? selectedFormat : null);
+    if (chosenFormat == null) {
+      throw StateError('Select a supported UVC resolution and frame rate first');
+    }
+
+    // Keep the remote quality override in place when switching devices or modes.
     final hadCapture = _textureKey >= 0;
     if (hadCapture) {
       await _stopCapture(exitUvcMode: false);
@@ -101,14 +260,21 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       if (ptr <= 0) {
         throw StateError('Failed to get the UVC preview texture pointer');
       }
-      final error =
-          await bind.localUvcStart(index: device.index, texturePtr: ptr);
+      final error = await bind.localUvcStartWithFormat(
+        index: device.index,
+        width: chosenFormat.width,
+        height: chosenFormat.height,
+        fps: chosenFormat.fps,
+        pixelFormat: chosenFormat.pixelFormat,
+        texturePtr: ptr,
+      );
       if (error.isNotEmpty) throw StateError(error);
       nativeStarted = true;
 
       _textureKey = key;
       textureId = id;
       selectedDevice = device;
+      selectedFormat = chosenFormat;
       isActive = true;
       notifyListeners();
       await _startFpsMonitor();
@@ -125,7 +291,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       if (_textureKey == key) {
         _textureKey = -1;
         textureId = -1;
-        selectedDevice = null;
+        selectedDevice = device;
+        selectedFormat = chosenFormat;
         isActive = false;
         if (!_disposed) notifyListeners();
       }
@@ -184,7 +351,6 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     final key = _textureKey;
     isActive = false;
     textureId = -1;
-    selectedDevice = null;
     if (!_disposed) notifyListeners();
 
     try {

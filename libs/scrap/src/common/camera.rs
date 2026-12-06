@@ -7,7 +7,7 @@ use std::{
 use nokhwa::{
     pixel_format::RgbAFormat,
     query,
-    utils::{ApiBackend, CameraIndex, RequestedFormat, RequestedFormatType},
+    utils::{ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType},
     Camera,
 };
 
@@ -161,6 +161,13 @@ impl Cameras {
     }
 
     fn create_camera(index: &CameraIndex) -> ResultType<Camera> {
+        Self::create_camera_with_format(index, None)
+    }
+
+    fn create_camera_with_format(
+        index: &CameraIndex,
+        selected_format: Option<CameraFormat>,
+    ) -> ResultType<Camera> {
         #[cfg(target_os = "macos")]
         if !is_camera_supported() {
             bail!("Camera is not supported on this macOS version");
@@ -169,10 +176,11 @@ impl Cameras {
         if !nokhwa::nokhwa_check() {
             bail!("Camera permission not granted");
         }
-        let format_type = if cfg!(target_os = "linux") {
-            RequestedFormatType::None
-        } else {
-            RequestedFormatType::AbsoluteHighestResolution
+
+        let format_type = match selected_format {
+            Some(format) => RequestedFormatType::Exact(format),
+            None if cfg!(target_os = "linux") => RequestedFormatType::None,
+            None => RequestedFormatType::AbsoluteHighestResolution,
         };
         let result = Camera::new(
             index.clone(),
@@ -195,6 +203,35 @@ impl Cameras {
         })
     }
 
+    /// Return all camera modes that can be decoded into the RGBA preview texture.
+    pub fn get_camera_formats(index: usize) -> ResultType<Vec<CameraFormat>> {
+        let index = CameraIndex::Index(index as u32);
+        let mut camera = Self::create_camera(&index)?;
+        let mut formats = camera.compatible_camera_formats()?;
+        formats.retain(|format| {
+            matches!(
+                format.format(),
+                FrameFormat::MJPEG | FrameFormat::YUYV | FrameFormat::NV12 | FrameFormat::RAWRGB
+            )
+        });
+        formats.sort_by_key(|format| {
+            (
+                format.width(),
+                format.height(),
+                format.frame_rate(),
+                format.format(),
+            )
+        });
+        formats.dedup_by(|a, b| {
+            a.width() == b.width()
+                && a.height() == b.height()
+                && a.frame_rate() == b.frame_rate()
+                && a.format() == b.format()
+        });
+        Ok(formats)
+    }
+
+
     pub fn get_sync_cameras() -> Vec<DisplayInfo> {
         SYNC_CAMERA_DISPLAYS.lock().unwrap().clone()
     }
@@ -202,6 +239,22 @@ impl Cameras {
     pub fn get_capturer(current: usize) -> ResultType<Box<dyn TraitCapturer>> {
         Ok(Box::new(CameraCapturer::new(current)?))
     }
+
+    /// Create a capturer using an explicitly selected camera mode.
+    pub fn get_capturer_with_format(
+        current: usize,
+        width: u32,
+        height: u32,
+        fps: u32,
+        pixel_format: &str,
+    ) -> ResultType<Box<dyn TraitCapturer>> {
+        let frame_format = pixel_format
+            .parse::<FrameFormat>()
+            .map_err(|e| anyhow::anyhow!("Invalid UVC pixel format: {e}"))?;
+        let format = CameraFormat::new_from(width, height, frame_format, fps);
+        Ok(Box::new(CameraCapturer::new_with_format(current, format)?))
+    }
+
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
@@ -248,6 +301,18 @@ impl CameraCapturer {
             last_data: Vec::new(),
         })
     }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn new_with_format(current: usize, format: CameraFormat) -> ResultType<Self> {
+        let index = CameraIndex::Index(current as u32);
+        let camera = Cameras::create_camera_with_format(&index, Some(format))?;
+        Ok(CameraCapturer {
+            camera,
+            data: Vec::new(),
+            last_data: Vec::new(),
+        })
+    }
+
 
     #[allow(dead_code)]
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]

@@ -3003,13 +3003,44 @@ class _LocalUvcMenu extends StatelessWidget {
   final LocalUvcPreviewModel model;
   final bool enabled;
 
-  Future<void> _start(BuildContext context, LocalUvcDevice device) async {
+  Future<void> _start(BuildContext context) async {
+    final device = model.selectedDevice;
+    final format = model.selectedFormat;
+    if (device == null || format == null) return;
     try {
-      await model.start(device);
+      await model.start(device, format: format);
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Failed to start UVC preview: $e')),
+      );
+    }
+  }
+
+  Future<void> _selectDevice(
+    BuildContext context,
+    LocalUvcDevice device,
+  ) async {
+    try {
+      await model.selectDevice(device);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to select UVC device: $e')),
+      );
+    }
+  }
+
+  Future<void> _selectFormat(
+    BuildContext context,
+    LocalUvcFormat format,
+  ) async {
+    try {
+      await model.selectFormat(format);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to change UVC mode: $e')),
       );
     }
   }
@@ -3033,12 +3064,16 @@ class _LocalUvcMenu extends StatelessWidget {
             onPressed: null,
           );
         }
+
+        final selectedDevice = model.selectedDevice;
+        final selectedFormat = model.selectedFormat;
+        final modeLabel = selectedFormat?.label ?? 'Not selected';
         return _IconSubmenuButton(
           ffi: ffi,
           icon: icon,
-          tooltip: model.selectedDevice == null
+          tooltip: selectedDevice == null
               ? 'Local UVC preview'
-              : 'UVC: ${model.selectedDevice!.name}',
+              : 'UVC: ${selectedDevice.name} · $modeLabel',
           color: model.isActive
               ? _ToolbarTheme.redColor
               : _ToolbarTheme.blueColor,
@@ -3047,33 +3082,87 @@ class _LocalUvcMenu extends StatelessWidget {
               : _ToolbarTheme.hoverBlueColor,
           menuChildrenGetter: (_) {
             final items = <Widget>[];
-            if (model.isActive) {
-              items.add(MenuButton(
-                ffi: ffi,
-                onPressed: () => unawaited(model.stop()),
-                child: const Text('Stop UVC preview'),
-              ));
-            }
+
+            items.add(MenuButton(
+              ffi: ffi,
+              onPressed: model.isActive
+                  ? () => unawaited(model.stop())
+                  : selectedDevice != null && selectedFormat != null
+                      ? () => unawaited(_start(context))
+                      : null,
+              child: Text(
+                model.isActive ? 'Stop UVC preview' : 'Start UVC preview',
+              ),
+            ));
+
+            items.add(_SubmenuButton(
+              ffi: ffi,
+              child: Text(
+                selectedDevice == null
+                    ? 'Select UVC device'
+                    : 'UVC device: ${selectedDevice.name}',
+              ),
+              menuChildren: [
+                if (model.devices.isEmpty)
+                  MenuButton(
+                    ffi: ffi,
+                    onPressed: null,
+                    child: const Text('No video input devices found'),
+                  )
+                else
+                  for (final device in model.devices)
+                    MenuButton(
+                      ffi: ffi,
+                      onPressed: () => unawaited(_selectDevice(context, device)),
+                      trailingIcon:
+                          selectedDevice?.index == device.index
+                              ? const Icon(Icons.check, size: 18)
+                              : null,
+                      child: Text(device.name),
+                    ),
+              ],
+            ));
+
+            items.add(_SubmenuButton(
+              ffi: ffi,
+              child: Text('Resolution / FPS: $modeLabel'),
+              menuChildren: [
+                if (selectedDevice == null)
+                  MenuButton(
+                    ffi: ffi,
+                    onPressed: null,
+                    child: const Text('Select a UVC device first'),
+                  )
+                else if (model.isLoadingFormats)
+                  MenuButton(
+                    ffi: ffi,
+                    onPressed: null,
+                    child: const Text('Loading supported modes...'),
+                  )
+                else if (model.formats.isEmpty)
+                  MenuButton(
+                    ffi: ffi,
+                    onPressed: null,
+                    child: const Text('No compatible capture modes'),
+                  )
+                else
+                  for (final format in model.formats)
+                    MenuButton(
+                      ffi: ffi,
+                      onPressed: () => unawaited(_selectFormat(context, format)),
+                      trailingIcon: selectedFormat?.key == format.key
+                          ? const Icon(Icons.check, size: 18)
+                          : null,
+                      child: Text(format.label),
+                    ),
+              ],
+            ));
+
             items.add(MenuButton(
               ffi: ffi,
               onPressed: () => unawaited(model.refresh()),
               child: const Text('Refresh video devices'),
             ));
-            if (model.devices.isEmpty) {
-              items.add(MenuButton(
-                ffi: ffi,
-                onPressed: null,
-                child: const Text('No video input devices found'),
-              ));
-            } else {
-              for (final device in model.devices) {
-                items.add(MenuButton(
-                  ffi: ffi,
-                  onPressed: () => _start(context, device),
-                  child: Text(device.toString()),
-                ));
-              }
-            }
             return items;
           },
         );

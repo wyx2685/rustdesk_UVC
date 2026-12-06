@@ -2363,12 +2363,39 @@ pub fn local_uvc_list() -> String {
     super::flutter::local_uvc_list()
 }
 
+pub fn local_uvc_formats(index: usize) -> String {
+    super::flutter::local_uvc_formats(index)
+}
+
+
 pub fn local_uvc_start(index: usize, texture_ptr: usize) -> String {
     match super::flutter::local_uvc_start(index, texture_ptr) {
         Ok(()) => String::new(),
         Err(e) => e.to_string(),
     }
 }
+
+pub fn local_uvc_start_with_format(
+    index: usize,
+    width: u32,
+    height: u32,
+    fps: u32,
+    pixel_format: String,
+    texture_ptr: usize,
+) -> String {
+    match super::flutter::local_uvc_start_with_format(
+        index,
+        width,
+        height,
+        fps,
+        pixel_format,
+        texture_ptr,
+    ) {
+        Ok(()) => String::new(),
+        Err(e) => e.to_string(),
+    }
+}
+
 
 pub fn local_uvc_stop() {
     super::flutter::local_uvc_stop();
