@@ -1,6 +1,9 @@
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -22,6 +25,11 @@ use crate::{Frame, TraitCapturer};
 use crate::{PixelBuffer, Pixfmt};
 
 pub const PRIMARY_CAMERA_IDX: usize = 0;
+
+// A local screenshot request must be able to obtain an unchanged camera frame.
+// CameraCapturer normally suppresses duplicate frames to avoid needless texture
+// updates; this one-shot flag bypasses that check for the next decoded frame.
+static FORCE_NEXT_FRAME: AtomicBool = AtomicBool::new(false);
 lazy_static::lazy_static! {
     static ref SYNC_CAMERA_DISPLAYS: Arc<Mutex<Vec<DisplayInfo>>> = Arc::new(Mutex::new(Vec::new()));
 }
@@ -66,9 +74,18 @@ fn ensure_macos_camera_permission() -> ResultType<()> {
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl Cameras {
+    /// Request one frame even if it is pixel-identical to the previous frame.
+    pub fn request_next_frame() {
+        FORCE_NEXT_FRAME.store(true, Ordering::Release);
+    }
+
     /// Return stable backend device indices (Media Foundation symbolic links
     /// on Windows) in the same order as the current device enumeration.
     pub fn get_camera_ids() -> ResultType<Vec<String>> {
+        #[cfg(target_os = "macos")]
+        if !is_camera_supported() {
+            return Ok(Vec::new());
+        }
         #[cfg(target_os = "macos")]
         ensure_macos_camera_permission()?;
         match query(ApiBackend::Auto) {
@@ -353,7 +370,11 @@ impl TraitCapturer for CameraCapturer {
                 match buffer.decode_image::<RgbAFormat>() {
                     Ok(decoded) => {
                         self.data = decoded.as_raw().to_vec();
-                        crate::would_block_if_equal(&mut self.last_data, &self.data)?;
+                        if FORCE_NEXT_FRAME.swap(false, Ordering::AcqRel) {
+                            self.last_data.clone_from(&self.data);
+                        } else {
+                            crate::would_block_if_equal(&mut self.last_data, &self.data)?;
+                        }
                         cfg_if::cfg_if! {
                             if #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] {
                                 Ok(Frame::PixelBuffer(PixelBuffer::new(

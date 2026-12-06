@@ -258,6 +258,7 @@ struct SessionHandler {
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
     renderer: VideoRenderer,
+    local_uvc_active: bool,
     local_uvc_video_paused: bool,
 }
 
@@ -2258,7 +2259,7 @@ pub fn local_uvc_take_screenshot(id: &SessionID) -> bool {
         .read()
         .unwrap()
         .get(id)
-        .is_some_and(|handler| handler.local_uvc_video_paused);
+        .is_some_and(|handler| handler.local_uvc_active);
     if !is_owner { return false; }
 
     let capture_guard = LOCAL_UVC_CAPTURE.lock().unwrap();
@@ -2267,6 +2268,8 @@ pub fn local_uvc_take_screenshot(id: &SessionID) -> bool {
     let mut pending = capture.screenshot_request.lock().unwrap();
     if pending.is_none() {
         *pending = Some(id.clone());
+        drop(pending);
+        scrap::camera::Cameras::request_next_frame();
     }
     true
 }
@@ -2285,7 +2288,7 @@ pub fn local_uvc_record_screen(id: &SessionID, start: bool) -> bool {
         .read()
         .unwrap()
         .get(id)
-        .is_some_and(|handler| handler.local_uvc_video_paused);
+        .is_some_and(|handler| handler.local_uvc_active);
     if !is_owner { return false; }
 
     let mut capture_guard = LOCAL_UVC_CAPTURE.lock().unwrap();
@@ -2778,17 +2781,15 @@ pub mod sessions {
         }
     }
 
-    /// Pause only remote video for a single-UI-session connection. Audio and
-    /// the rest of the RustDesk session remain untouched.
+    /// Mark this UI session as displaying local UVC. Stop the remote video
+    /// subscription only when the peer supports it and no other UI session
+    /// still needs the shared stream. Audio and control services are untouched.
     pub fn set_local_uvc_video_paused(id: &SessionID, paused: bool) -> bool {
         let Some(session) = get_session_by_session_id(id) else { return false; };
         let pi = session.ui_handler.peer_info.read().unwrap().clone();
-        if get_version_number(&pi.version) < get_version_number("1.5.0") {
-            return false;
-        }
 
-        // This fork currently has one native UVC capture slot. Do not let a
-        // second remote window steal or stop the first window's capture.
+        // There is one native UVC capture slot. A second window must not take
+        // ownership of it, but it may continue using the remote video stream.
         let mut capture_guard = LOCAL_UVC_CAPTURE.lock().unwrap();
         let Some(capture) = capture_guard.as_mut() else { return false; };
         if capture.owner.is_some() && capture.owner.as_ref() != Some(id) {
@@ -2796,37 +2797,58 @@ pub mod sessions {
         }
 
         let mut handlers = session.ui_handler.session_handlers.write().unwrap();
-        if paused && handlers.len() != 1 {
-            return false;
-        }
+        let single_ui_session = handlers.len() == 1;
         let Some(handler) = handlers.get_mut(id) else { return false; };
         if paused {
-            handler.local_uvc_video_paused = true;
+            if handler.local_uvc_active {
+                return true;
+            }
+            let can_pause_remote = get_version_number(&pi.version) >= get_version_number("1.5.0")
+                && single_ui_session;
+            handler.local_uvc_active = true;
+            handler.local_uvc_video_paused = can_pause_remote;
             capture.owner = Some(id.clone());
             drop(handlers);
             drop(capture_guard);
-            session.capture_displays(vec![], vec![], vec![]);
-        } else if handler.local_uvc_video_paused {
+            if can_pause_remote {
+                session.capture_displays(vec![], vec![], vec![]);
+            }
+        } else if handler.local_uvc_active {
+            let was_paused = handler.local_uvc_video_paused;
+            handler.local_uvc_active = false;
             handler.local_uvc_video_paused = false;
-            let mut displays: Vec<i32> = if handler.displays.contains(&usize::MAX) {
-                // kAllDisplayValue (-1) is stored as usize::MAX. Re-subscribe
-                // each real monitor rather than sending the invalid sentinel.
-                (0..pi.displays.len()).map(|display| display as i32).collect()
+            let displays: Vec<i32> = if was_paused {
+                if handler.displays.contains(&usize::MAX) {
+                    // kAllDisplayValue (-1) is stored as usize::MAX. Re-subscribe
+                    // each real monitor rather than sending the invalid sentinel.
+                    (0..pi.displays.len()).map(|display| display as i32).collect()
+                } else {
+                    handler.displays.iter().map(|display| *display as i32).collect()
+                }
             } else {
-                handler.displays.iter().map(|display| *display as i32).collect()
+                Vec::new()
             };
-            if displays.is_empty() { displays.push(pi.current_display as i32); }
             let was_recording = capture.recording_requested.swap(false, Ordering::Relaxed);
             *capture.recording_context.lock().unwrap() = None;
-            *capture.screenshot_request.lock().unwrap() = None;
+            let pending_screenshot = capture.screenshot_request.lock().unwrap().take();
             capture.owner = None;
             drop(handlers);
             drop(capture_guard);
             if was_recording {
                 session.ui_handler.update_record_status(false);
             }
-            session.capture_displays(vec![], vec![], displays.clone());
-            for display in displays { session.refresh_video(display); }
+            if let Some(sid) = pending_screenshot {
+                session.ui_handler.handle_screenshot_resp(
+                    sid.to_string(),
+                    "UVC preview stopped before the screenshot was ready".to_owned(),
+                );
+            }
+            if was_paused {
+                session.capture_displays(vec![], vec![], displays.clone());
+                for display in displays {
+                    session.refresh_video(display);
+                }
+            }
         }
         true
     }
