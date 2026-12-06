@@ -2354,6 +2354,22 @@ pub fn session_next_rgba(session_id: SessionID, display: usize) -> SyncReturn<()
     SyncReturn(super::flutter::session_next_rgba(session_id, display))
 }
 
+
+pub fn local_uvc_list() -> SyncReturn<String> {
+    SyncReturn(super::flutter::local_uvc_list())
+}
+
+pub fn local_uvc_start(index: usize, texture_ptr: usize) -> SyncReturn<String> {
+    match super::flutter::local_uvc_start(index, texture_ptr) {
+        Ok(()) => SyncReturn(String::new()),
+        Err(e) => SyncReturn(e.to_string()),
+    }
+}
+
+pub fn local_uvc_stop() {
+    super::flutter::local_uvc_stop();
+}
+
 pub fn session_register_pixelbuffer_texture(
     session_id: SessionID,
     display: usize,
