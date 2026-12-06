@@ -15,6 +15,7 @@ import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/toolbar.dart';
 import '../../models/model.dart';
+import '../../models/local_uvc_model.dart';
 import '../../models/input_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
@@ -130,6 +131,7 @@ class _RemotePageState extends State<RemotePage>
   Function(bool)? _onEnterOrLeaveImage4Toolbar;
 
   late FFI _ffi;
+  late final LocalUvcPreviewModel _localUvcPreview;
   Worker? _waylandKeyboardModeWorker;
   bool _waylandKeyboardModeNormalized = false;
   bool _waylandKeyboardModeNormalizing = false;
@@ -150,6 +152,8 @@ class _RemotePageState extends State<RemotePage>
   @override
   void initState() {
     super.initState();
+    _localUvcPreview = LocalUvcPreviewModel();
+    unawaited(_localUvcPreview.refresh());
     _ffi = FFI(widget.sessionId);
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
@@ -663,6 +667,7 @@ class _RemotePageState extends State<RemotePage>
       _tabStateSubscription?.cancel();
       WidgetsBinding.instance.removeObserver(this);
     }
+    await _localUvcPreview.disposePreview();
     super.dispose();
     debugPrint("REMOTE PAGE dispose session $sessionId ${widget.id}");
 
@@ -987,6 +992,7 @@ class _RemotePageState extends State<RemotePage>
                             _buildRawTouchAndPointerRegion(
                                 child, enterView, leaveView),
                         ffi: _ffi,
+                        localUvcPreview: _localUvcPreview,
                       );
                     }),
             );
@@ -995,14 +1001,36 @@ class _RemotePageState extends State<RemotePage>
       )
     ];
 
+    if (isWindows) {
+      final currentDisplay = _ffi.ffiModel.pi.currentDisplay;
+      final displayCount = _ffi.ffiModel.pi.getCurDisplays().length;
+      final canUseLocalUvc =
+          currentDisplay != kAllDisplayValue || displayCount <= 1;
+      paints.add(Positioned(
+        top: 10,
+        left: 10,
+        child: LocalUvcPreviewButton(
+          model: _localUvcPreview,
+          enabled: canUseLocalUvc,
+        ),
+      ));
+    }
+
     if (!_ffi.canvasModel.cursorEmbedded) {
-      paints
-          .add(Obx(() => _showRemoteCursor.isFalse || _remoteCursorMoved.isFalse
+      // The HDMI capture already contains the host cursor; avoid drawing the
+      // separate RustDesk cursor on top of the local UVC preview.
+      paints.add(AnimatedBuilder(
+        animation: _localUvcPreview,
+        builder: (context, _) {
+          if (_localUvcPreview.isActive) return const Offstage();
+          return Obx(() => _showRemoteCursor.isFalse || _remoteCursorMoved.isFalse
               ? Offstage()
               : CursorPaint(
                   id: widget.id,
                   zoomCursor: _zoomCursor,
-                )));
+                ));
+        },
+      ));
     }
     paints.add(
       Positioned(
@@ -1083,6 +1111,7 @@ class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
 
 class ImagePaint extends StatefulWidget {
   final FFI ffi;
+  final LocalUvcPreviewModel localUvcPreview;
   final String id;
   final RxBool zoomCursor;
   final RxBool cursorOverImage;
@@ -1093,6 +1122,7 @@ class ImagePaint extends StatefulWidget {
   ImagePaint(
       {Key? key,
       required this.ffi,
+      required this.localUvcPreview,
       required this.id,
       required this.zoomCursor,
       required this.cursorOverImage,
@@ -1166,11 +1196,13 @@ class _ImagePaintState extends State<ImagePaint> {
       final paintWidth = c.getDisplayWidth() * s;
       final paintHeight = c.getDisplayHeight() * s;
       final paintSize = Size(paintWidth, paintHeight);
-      final paintWidget =
+      final remotePaintWidget =
           m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
               ? _BuildPaintTextureRender(
                   c, s, Offset.zero, paintSize, isViewOriginal())
               : _buildScrollbarNonTextureRender(m, paintSize, s);
+      final paintWidget =
+          _withLocalUvcPreview(remotePaintWidget, paintSize, isViewOriginal());
       return NotificationListener<ScrollNotification>(
           onNotification: (notification) {
             c.updateScrollPercent();
@@ -1188,7 +1220,7 @@ class _ImagePaintState extends State<ImagePaint> {
           ));
     } else {
       if (c.size.width > 0 && c.size.height > 0) {
-        final paintWidget =
+        final remotePaintWidget =
             m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
                 ? _BuildPaintTextureRender(
                     c,
@@ -1200,11 +1232,37 @@ class _ImagePaintState extends State<ImagePaint> {
                     c.size,
                     isViewOriginal())
                 : _buildScrollAutoNonTextureRender(m, c, s);
+        final paintWidget =
+            _withLocalUvcPreview(remotePaintWidget, c.size, isViewOriginal());
         return mouseRegion(child: _buildListener(paintWidget));
       } else {
         return Container();
       }
     }
+  }
+
+
+  Widget _withLocalUvcPreview(
+      Widget remoteWidget, Size size, bool isViewOriginal) {
+    return AnimatedBuilder(
+      animation: widget.localUvcPreview,
+      child: remoteWidget,
+      builder: (context, child) {
+        final preview = widget.localUvcPreview;
+        if (!preview.isActive || preview.textureId < 0) {
+          return child ?? const SizedBox.shrink();
+        }
+        return SizedBox(
+          width: size.width,
+          height: size.height,
+          child: Texture(
+            textureId: preview.textureId,
+            filterQuality:
+                isViewOriginal ? FilterQuality.none : FilterQuality.low,
+          ),
+        );
+      },
+    );
   }
 
   /// Matches desktop cursors to the rendered image and native pixel units.
