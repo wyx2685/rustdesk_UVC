@@ -6,16 +6,7 @@ on:
     paths-ignore:
     - "docs/**"
     - "README.md"
-  push:
-    branches:
-      - master
-    paths-ignore:
-      - ".github/**"
-      - "docs/**"
-      - "README.md"
-      - "res/**"
-      - "appimage/**"
-      - "flatpak/**"
+  # Fork: run on demand or PRs; portable builds have their own trigger.
 
 jobs:
   run-ci:

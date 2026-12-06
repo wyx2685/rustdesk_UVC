@@ -1,9 +1,7 @@
 name: Flutter Nightly Build
 
 on:
-  schedule:
-    # schedule build every night
-    - cron: "0 0 * * *"
+  # Fork: only run the full nightly build on demand.
   workflow_dispatch:
 
 jobs:

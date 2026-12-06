@@ -2,11 +2,12 @@ name: Windows x64 Portable Build
 
 on:
   # Manual dispatch is retained for API/CLI use. The workflow itself is only
-  # auto-run when the dedicated trigger file changes on the development branch.
+  # auto-run when the dedicated trigger file changes on either UVC branch.
   workflow_dispatch:
   push:
     branches:
-      - ci/windows-x64-portable
+      - master
+      - feature/uvc-ffmpeg-directshow
     paths:
       - .github/portable-build.trigger
 

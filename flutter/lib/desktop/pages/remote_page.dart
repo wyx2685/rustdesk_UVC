@@ -1192,7 +1192,8 @@ class _ImagePaintState extends State<ImagePaint> {
                   c, s, Offset.zero, paintSize, isViewOriginal())
               : _buildScrollbarNonTextureRender(m, paintSize, s);
       final paintWidget =
-          _withLocalUvcPreview(remotePaintWidget, paintSize, isViewOriginal());
+          _withLocalUvcPreview(
+              remotePaintWidget, c, s, Offset.zero, paintSize, isViewOriginal());
       return NotificationListener<ScrollNotification>(
           onNotification: (notification) {
             c.updateScrollPercent();
@@ -1210,20 +1211,17 @@ class _ImagePaintState extends State<ImagePaint> {
           ));
     } else {
       if (c.size.width > 0 && c.size.height > 0) {
+        final offset = Offset(
+          isLinux ? c.x.toInt().toDouble() : c.x,
+          isLinux ? c.y.toInt().toDouble() : c.y,
+        );
         final remotePaintWidget =
             m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
                 ? _BuildPaintTextureRender(
-                    c,
-                    s,
-                    Offset(
-                      isLinux ? c.x.toInt().toDouble() : c.x,
-                      isLinux ? c.y.toInt().toDouble() : c.y,
-                    ),
-                    c.size,
-                    isViewOriginal())
+                    c, s, offset, c.size, isViewOriginal())
                 : _buildScrollAutoNonTextureRender(m, c, s);
-        final paintWidget =
-            _withLocalUvcPreview(remotePaintWidget, c.size, isViewOriginal());
+        final paintWidget = _withLocalUvcPreview(
+            remotePaintWidget, c, s, offset, c.size, isViewOriginal());
         return mouseRegion(child: _buildListener(paintWidget));
       } else {
         return Container();
@@ -1232,8 +1230,8 @@ class _ImagePaintState extends State<ImagePaint> {
   }
 
 
-  Widget _withLocalUvcPreview(
-      Widget remoteWidget, Size size, bool isViewOriginal) {
+  Widget _withLocalUvcPreview(Widget remoteWidget, CanvasModel c, double s,
+      Offset offset, Size size, bool isViewOriginal) {
     return AnimatedBuilder(
       animation: widget.localUvcPreview,
       child: remoteWidget,
@@ -1242,15 +1240,15 @@ class _ImagePaintState extends State<ImagePaint> {
         if (!preview.isActive || preview.textureId < 0) {
           return child ?? const SizedBox.shrink();
         }
-        return SizedBox(
-          width: size.width,
-          height: size.height,
-          child: Texture(
-            textureId: preview.textureId,
-            filterQuality:
-                isViewOriginal ? FilterQuality.none : FilterQuality.low,
-          ),
-        );
+        // Use the same viewport, display rectangle, scale and offsets as the
+        // remote texture. Filling the canvas would shift/stretch the UVC image
+        // relative to the remote image and its mouse-coordinate mapping.
+        if (c.parent.target?.ffiModel.pi.getCurDisplays().length != 1) {
+          return child ?? const SizedBox.shrink();
+        }
+        return _BuildPaintTextureRender(
+            c, s, offset, size, isViewOriginal,
+            localTextureId: preview.textureId);
       },
     );
   }
@@ -1342,7 +1340,8 @@ class _ImagePaintState extends State<ImagePaint> {
   }
 
   Widget _BuildPaintTextureRender(
-      CanvasModel c, double s, Offset offset, Size size, bool isViewOriginal) {
+      CanvasModel c, double s, Offset offset, Size size, bool isViewOriginal,
+      {int? localTextureId}) {
     final ffiModel = c.parent.target!.ffiModel;
     final displays = ffiModel.pi.getCurDisplays();
     final children = <Widget>[];
@@ -1353,8 +1352,10 @@ class _ImagePaintState extends State<ImagePaint> {
     final isPeerLinux = ffiModel.isPeerLinux;
     final curDisplay = ffiModel.pi.currentDisplay;
     for (var i = 0; i < displays.length; i++) {
-      final textureId = widget.ffi.textureModel
-          .getTextureId(curDisplay == kAllDisplayValue ? i : curDisplay);
+      final textureId = localTextureId == null
+          ? widget.ffi.textureModel
+              .getTextureId(curDisplay == kAllDisplayValue ? i : curDisplay)
+          : null;
       if (true) {
         // both "textureId.value != -1" and "true" seems ok
         final sizeScale = isPeerLinux ? s / displays[i].scale : s;
@@ -1364,11 +1365,17 @@ class _ImagePaintState extends State<ImagePaint> {
           width: displays[i].width * sizeScale,
           height: displays[i].height * sizeScale,
           child: _trackCursorDisplay(
-            Obx(() => Texture(
-                  textureId: textureId.value,
-                  filterQuality:
-                      isViewOriginal ? FilterQuality.none : FilterQuality.low,
-                )),
+            localTextureId != null
+                ? Texture(
+                    textureId: localTextureId,
+                    filterQuality:
+                        isViewOriginal ? FilterQuality.none : FilterQuality.low,
+                  )
+                : Obx(() => Texture(
+                      textureId: textureId!.value,
+                      filterQuality:
+                          isViewOriginal ? FilterQuality.none : FilterQuality.low,
+                    )),
             displays[i],
           ),
         ));
