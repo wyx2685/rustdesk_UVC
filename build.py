@@ -866,9 +866,10 @@ def build_flutter_arch_manjaro(version, features):
     system2('HBB=`pwd`/.. FLUTTER=1 makepkg -f')
 
 
-def build_flutter_windows(version, features, skip_portable_pack):
+def build_flutter_windows(version, features, skip_portable_pack, cargo_built=False):
     if not skip_cargo:
-        system2(f'cargo build --locked --features {features} --lib --release')
+        if not cargo_built:
+            system2(f'cargo build --locked --features {features} --lib --release')
         if not os.path.exists("target/release/librustdesk.dll"):
             print("cargo build failed, please check rust source code.")
             exit(-1)
@@ -935,14 +936,37 @@ def main():
     res_dir = 'resources'
     external_resources(flutter, args, res_dir)
     if windows:
-        # build virtual display dynamic library
+        if flutter:
+            cargo_built = False
+            if skip_cargo:
+                # Preserve the existing --skip-cargo behavior: build only the virtual display helper.
+                os.chdir('libs/virtual_display/dylib')
+                system2('cargo build --locked --release')
+                os.chdir('../../..')
+            else:
+                # Build both workspace libraries together so Cargo unifies shared dependency
+                # features (notably hbb_common) instead of compiling separate feature variants.
+                cargo_features = ','.join(
+                    f'rustdesk/{feature}' for feature in features.split(',') if feature
+                )
+                cargo_command = (
+                    'cargo build --locked --release --lib '
+                    '--package rustdesk --package dylib_virtual_display'
+                )
+                if cargo_features:
+                    cargo_command += f' --features {cargo_features}'
+                system2(cargo_command)
+                cargo_built = True
+
+            build_flutter_windows(
+                version, features, args.skip_portable_pack, cargo_built=cargo_built
+            )
+            return
+
+        # Non-Flutter Windows build keeps its existing separate helper build.
         os.chdir('libs/virtual_display/dylib')
         system2('cargo build --locked --release')
         os.chdir('../../..')
-
-        if flutter:
-            build_flutter_windows(version, features, args.skip_portable_pack)
-            return
         system2('cargo build --locked --release --features ' + features)
         # system2('upx.exe target/release/rustdesk.exe')
         system2('mv target/release/rustdesk.exe target/release/RustDesk.exe')
