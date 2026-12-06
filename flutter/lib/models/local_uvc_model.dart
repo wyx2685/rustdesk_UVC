@@ -162,7 +162,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       formats = values
           .map((value) =>
               LocalUvcFormat.fromJson(value as Map<String, dynamic>))
-          .toList(growable: false);
+          .toList(growable: true)
+        ..sort(_compareFormats);
       LocalUvcFormat? preferred;
       if (preserveKey != null) {
         for (final format in formats) {
@@ -179,35 +180,36 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     }
   }
 
+  int _formatRank(LocalUvcFormat format) {
+    if (format.width == 1920 &&
+        format.height == 1080 &&
+        format.fps == 60) {
+      return 0;
+    }
+    if (format.width == 1920 && format.height == 1080) return 1;
+    if (format.width <= 1920 &&
+        format.height <= 1080 &&
+        format.fps >= 60) {
+      return 2;
+    }
+    if (format.width <= 1920 && format.height <= 1080) return 3;
+    return 4;
+  }
+
+  int _compareFormats(LocalUvcFormat a, LocalUvcFormat b) {
+    var result = _formatRank(a).compareTo(_formatRank(b));
+    if (result != 0) return result;
+    result = b.fps.compareTo(a.fps);
+    if (result != 0) return result;
+    result = (b.width * b.height).compareTo(a.width * a.height);
+    if (result != 0) return result;
+    return (a.pixelFormat == 'MJPEG' ? 0 : 1)
+        .compareTo(b.pixelFormat == 'MJPEG' ? 0 : 1);
+  }
+
   LocalUvcFormat? _choosePreferredFormat(List<LocalUvcFormat> available) {
     if (available.isEmpty) return null;
-    final sorted = List<LocalUvcFormat>.of(available);
-    int rank(LocalUvcFormat format) {
-      if (format.width == 1920 &&
-          format.height == 1080 &&
-          format.fps == 60) {
-        return 0;
-      }
-      if (format.width == 1920 && format.height == 1080) return 1;
-      if (format.width <= 1920 &&
-          format.height <= 1080 &&
-          format.fps >= 60) {
-        return 2;
-      }
-      if (format.width <= 1920 && format.height <= 1080) return 3;
-      return 4;
-    }
-
-    sorted.sort((a, b) {
-      var result = rank(a).compareTo(rank(b));
-      if (result != 0) return result;
-      result = b.fps.compareTo(a.fps);
-      if (result != 0) return result;
-      result = (b.width * b.height).compareTo(a.width * a.height);
-      if (result != 0) return result;
-      return (a.pixelFormat == 'MJPEG' ? 0 : 1)
-          .compareTo(b.pixelFormat == 'MJPEG' ? 0 : 1);
-    });
+    final sorted = List<LocalUvcFormat>.of(available)..sort(_compareFormats);
     return sorted.first;
   }
 
