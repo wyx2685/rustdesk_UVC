@@ -3917,93 +3917,27 @@ class QualityMonitorModel with ChangeNotifier {
   final _data = QualityMonitorData();
   final _uvcData = QualityMonitorData();
   bool _isUvcMode = false;
-  bool _hasSavedRemoteQuality = false;
-  String? _savedImageQuality;
-  int _savedCustomQuality = kDefaultQuality.toInt();
-  int _savedCustomFps = kDefaultFps.toInt();
-
   bool get show => _show;
   bool get isUvcMode => _isUvcMode;
   QualityMonitorData get data => _isUvcMode ? _uvcData : _data;
 
-  /// Switch the existing quality monitor to local UVC metrics and ask the
-  /// remote peer to minimize its video stream without closing the session.
   Future<void> enterUvcMode() async {
-    if (_isUvcMode) return;
+    final sessionId = parent.target?.sessionId;
+    if (sessionId == null) return;
+    await bind.sessionSetLocalUvcVideoPaused(sessionId: sessionId, paused: true);
     _isUvcMode = true;
     _uvcData.fps = null;
     notifyListeners();
-
-    final sessionId = parent.target?.sessionId;
-    if (sessionId == null) return;
-
-    try {
-      final currentImageQuality =
-          await bind.sessionGetImageQuality(sessionId: sessionId);
-      _savedImageQuality = currentImageQuality == null ||
-              currentImageQuality.isEmpty
-          ? kRemoteImageQualityBalanced
-          : currentImageQuality;
-      final customQuality =
-          await bind.sessionGetCustomImageQuality(sessionId: sessionId);
-      _savedCustomQuality = customQuality != null && customQuality.isNotEmpty
-          ? customQuality.first
-          : kDefaultQuality.toInt();
-      final customFps =
-          await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
-      _savedCustomFps =
-          int.tryParse(customFps ?? '') ?? kDefaultFps.toInt();
-      _hasSavedRemoteQuality = true;
-
-      // Custom quality is the only existing client option that controls both
-      // bitrate and FPS. Keep the session alive and use its minimum supported
-      // values while the local UVC texture is visible.
-      await bind.sessionSetImageQuality(
-          sessionId: sessionId, value: kRemoteImageQualityCustom);
-      await bind.sessionSetCustomImageQuality(
-          sessionId: sessionId, value: kMinQuality.toInt());
-      await bind.sessionSetCustomFps(
-          sessionId: sessionId, fps: kMinFps.toInt());
-    } catch (e) {
-      debugPrint('Failed to reduce remote video for UVC mode: $e');
-      await _restoreRemoteQuality();
-    }
   }
 
-  /// Restore the per-session remote video settings when UVC preview stops.
   Future<void> exitUvcMode() async {
-    await _restoreRemoteQuality();
+    final sessionId = parent.target?.sessionId;
+    if (sessionId != null) {
+      await bind.sessionSetLocalUvcVideoPaused(sessionId: sessionId, paused: false);
+    }
     _isUvcMode = false;
     _uvcData.fps = null;
     notifyListeners();
-  }
-
-  Future<void> _restoreRemoteQuality() async {
-    if (!_hasSavedRemoteQuality) return;
-    final sessionId = parent.target?.sessionId;
-    if (sessionId == null) {
-      _hasSavedRemoteQuality = false;
-      return;
-    }
-    try {
-      // Restore custom values first, then switch back to the previous quality
-      // mode so non-custom modes remain the active setting.
-      await bind.sessionSetImageQuality(
-          sessionId: sessionId, value: kRemoteImageQualityCustom);
-      await bind.sessionSetCustomImageQuality(
-          sessionId: sessionId, value: _savedCustomQuality);
-      await bind.sessionSetCustomFps(
-          sessionId: sessionId, fps: _savedCustomFps);
-      final previousQuality =
-          _savedImageQuality ?? kRemoteImageQualityBalanced;
-      if (previousQuality != kRemoteImageQualityCustom) {
-        await bind.sessionSetImageQuality(
-            sessionId: sessionId, value: previousQuality);
-      }
-      _hasSavedRemoteQuality = false;
-    } catch (e) {
-      debugPrint('Failed to restore remote video quality: $e');
-    }
   }
 
   void updateLocalUvcFps(double? fps) {

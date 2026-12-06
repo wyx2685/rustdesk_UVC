@@ -61,11 +61,15 @@ class LocalUvcFormat {
 
 class LocalUvcPreviewModel extends ChangeNotifier {
   LocalUvcPreviewModel({
+    this.loadPreference,
+    this.savePreference,
     this.onEnterUvcMode,
     this.onExitUvcMode,
     this.onFpsChanged,
   });
 
+  final Future<String> Function()? loadPreference;
+  final Future<void> Function(String)? savePreference;
   final Future<void> Function()? onEnterUvcMode;
   final Future<void> Function()? onExitUvcMode;
   final ValueChanged<double?>? onFpsChanged;
@@ -85,6 +89,41 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   int _lastFrameCount = 0;
   DateTime? _lastFpsSampleAt;
   Timer? _fpsTimer;
+
+  bool _restored = false;
+  Future<void> restorePreference() async {
+    if (_restored || _disposed) return;
+    _restored = true;
+    try {
+      final raw = await loadPreference?.call();
+      if (raw == null || raw.isEmpty) { await refresh(); return; }
+      final saved = jsonDecode(raw) as Map<String, dynamic>;
+      await refresh();
+      final matches = devices.where((d) => d.name == saved['device']).toList();
+      if (matches.length != 1 || _disposed) return;
+      await selectDevice(matches.single);
+      final modes = formats.where((f) => f.key == saved['format']).toList();
+      if (modes.length != 1 || _disposed) return;
+      selectedFormat = modes.single;
+      notifyListeners();
+      if (saved['enabled'] == true) await start(matches.single, format: modes.single);
+    } catch (e) {
+      debugPrint('Failed to restore UVC preference: $e');
+    }
+  }
+
+  Future<void> _savePreference(bool enabled) async {
+    final device = selectedDevice;
+    final format = selectedFormat;
+    if (device == null || format == null) return;
+    try {
+      await savePreference?.call(jsonEncode({
+        'enabled': enabled, 'device': device.name, 'format': format.key,
+      }));
+    } catch (e) {
+      debugPrint('Failed to save UVC preference: $e');
+    }
+  }
 
   Future<void> refresh() async {
     if (_disposed) return;
@@ -265,17 +304,13 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     // Keep the remote quality override in place when switching devices or modes.
     final hadCapture = _textureKey >= 0;
     if (hadCapture) {
-      await _stopCapture(exitUvcMode: false);
+      await _stopCapture(exitUvcMode: true);
     }
 
     final key = bind.getNextTextureKey();
     var textureCreated = false;
     var nativeStarted = false;
     try {
-      if (!hadCapture) {
-        await onEnterUvcMode?.call();
-      }
-
       final id = await _renderer.createTexture(key);
       if (id < 0) {
         throw StateError('Failed to create the UVC preview texture');
@@ -303,6 +338,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       selectedFormat = chosenFormat;
       isActive = true;
       notifyListeners();
+      await onEnterUvcMode?.call();
+      await _savePreference(true);
       await _startFpsMonitor();
     } catch (_) {
       _fpsTimer?.cancel();
@@ -374,6 +411,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     _lastFpsSampleAt = null;
     onFpsChanged?.call(null);
 
+    if (exitUvcMode) await onExitUvcMode?.call();
     final key = _textureKey;
     isActive = false;
     textureId = -1;
@@ -389,20 +427,19 @@ class LocalUvcPreviewModel extends ChangeNotifier {
         await _renderer.closeTexture(key);
       } finally {
         _textureKey = -1;
-        if (exitUvcMode) {
-          await onExitUvcMode?.call();
-        }
+
       }
     }
   }
 
   Future<void> stop() async {
     await _stopCapture(exitUvcMode: true);
+    await _savePreference(false);
   }
 
   Future<void> disposePreview() async {
     if (_disposed) return;
-    await stop();
+    await _stopCapture(exitUvcMode: true);
     _disposed = true;
     super.dispose();
   }

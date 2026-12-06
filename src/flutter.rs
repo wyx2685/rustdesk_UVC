@@ -254,6 +254,7 @@ struct SessionHandler {
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
     renderer: VideoRenderer,
+    local_uvc_video_paused: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -2504,6 +2505,31 @@ pub mod sessions {
                 remains_displays.iter().map(|d| *d as i32).collect(),
             );
         }
+    }
+
+    /// Pause only video; never change persistent quality or audio settings.
+    pub fn set_local_uvc_video_paused(id: &SessionID, paused: bool) -> bool {
+        let Some(session) = get_session_by_session_id(id) else { return false; };
+        let pi = session.ui_handler.peer_info.read().unwrap().clone();
+        if get_version_number(&pi.version) < get_version_number("1.5.0") {
+            return false;
+        }
+        let mut handlers = session.ui_handler.session_handlers.write().unwrap();
+        if paused && handlers.len() != 1 {
+            return false;
+        }
+        let Some(handler) = handlers.get_mut(id) else { return false; };
+        if paused {
+            handler.local_uvc_video_paused = true;
+            session.capture_displays(vec![], vec![], vec![]);
+        } else if handler.local_uvc_video_paused {
+            handler.local_uvc_video_paused = false;
+            let mut displays: Vec<i32> = handler.displays.iter().map(|d| *d as i32).collect();
+            if displays.is_empty() { displays.push(pi.current_display as i32); }
+            session.capture_displays(vec![], vec![], displays.clone());
+            for display in displays { session.refresh_video(display); }
+        }
+        true
     }
 
     pub fn session_switch_display(is_desktop: bool, session_id: SessionID, value: Vec<i32>) {

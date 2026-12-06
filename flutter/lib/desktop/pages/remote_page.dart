@@ -154,11 +154,14 @@ class _RemotePageState extends State<RemotePage>
     super.initState();
     _ffi = FFI(widget.sessionId);
     _localUvcPreview = LocalUvcPreviewModel(
+      loadPreference: () => bind.sessionGetPeerOption(
+          sessionId: sessionId, name: 'local-uvc-config'),
+      savePreference: (value) => bind.sessionPeerOption(
+          sessionId: sessionId, name: 'local-uvc-config', value: value),
       onEnterUvcMode: _ffi.qualityMonitorModel.enterUvcMode,
       onExitUvcMode: _ffi.qualityMonitorModel.exitUvcMode,
       onFpsChanged: _ffi.qualityMonitorModel.updateLocalUvcFps,
     );
-    unawaited(_localUvcPreview.refresh());
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
@@ -168,6 +171,7 @@ class _RemotePageState extends State<RemotePage>
     }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
+      unawaited(_localUvcPreview.restorePreference());
       _ffi.canvasModel.activateLocalCursor();
       showKBLayoutTypeChooserIfNeeded(
           _ffi.ffiModel.pi.platform, _ffi.dialogManager);

@@ -2359,6 +2359,10 @@ pub fn session_next_rgba(session_id: SessionID, display: usize) -> SyncReturn<()
 // Rust functions as Dart Futures by dispatching them through its task handler.
 // Declaring them async here makes the generated Rust wrapper pass the Future
 // itself to IntoIntoDart, which is unsupported by the pinned FRB 1.80.1 codegen.
+pub fn session_set_local_uvc_video_paused(session_id: SessionID, paused: bool) -> bool {
+    sessions::set_local_uvc_video_paused(&session_id, paused)
+}
+
 pub fn local_uvc_list() -> String {
     super::flutter::local_uvc_list()
 }
