@@ -65,6 +65,7 @@ struct LocalUvcCapture {
 lazy_static::lazy_static! {
     static ref LOCAL_UVC_CAPTURE: std::sync::Mutex<Option<LocalUvcCapture>> =
         std::sync::Mutex::new(None);
+    static ref LOCAL_UVC_FRAME_COUNT: AtomicUsize = AtomicUsize::new(0);
 }
 
 #[cfg(target_os = "windows")]
@@ -1841,6 +1842,7 @@ pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
             bail!("Invalid local UVC texture pointer");
         }
         stop_local_uvc_capture();
+        LOCAL_UVC_FRAME_COUNT.store(0, Ordering::Relaxed);
 
         let on_rgba = match &*TEXTURE_RGBA_RENDERER_PLUGIN {
             Ok(lib) => unsafe {
@@ -1906,6 +1908,7 @@ pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
                                     4,
                                 );
                             }
+                            LOCAL_UVC_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
                             if let Some(tx) = ready_tx.take() {
                                 let _ = tx.send(Ok(()));
                             }
@@ -1958,6 +1961,18 @@ pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
     {
         let _ = (index, texture_ptr);
         bail!("Local UVC preview is only supported on desktop");
+    }
+}
+
+/// Return the number of local UVC frames submitted since capture started.
+pub fn local_uvc_frame_count() -> usize {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        LOCAL_UVC_FRAME_COUNT.load(Ordering::Relaxed)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        0
     }
 }
 
