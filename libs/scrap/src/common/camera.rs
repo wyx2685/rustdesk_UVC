@@ -66,6 +66,22 @@ fn ensure_macos_camera_permission() -> ResultType<()> {
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl Cameras {
+    /// Return the backend's stable device index (Media Foundation symbolic link
+    /// on Windows) for the current enumeration position.
+    pub fn get_camera_id(index: usize) -> ResultType<String> {
+        #[cfg(target_os = "macos")]
+        ensure_macos_camera_permission()?;
+        match query(ApiBackend::Auto) {
+            Ok(cameras) => {
+                let Some(camera) = cameras.get(index) else {
+                    bail!("Camera index {index} is no longer available");
+                };
+                Ok(format!("{:?}", camera.index()))
+            }
+            Err(e) => bail!("Query cameras error: {}", e),
+        }
+    }
+
     pub fn all_info() -> ResultType<Vec<DisplayInfo>> {
         #[cfg(target_os = "macos")]
         if !is_camera_supported() {

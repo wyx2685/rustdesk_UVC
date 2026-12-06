@@ -10,12 +10,14 @@ import 'package:texture_rgba_renderer/texture_rgba_renderer.dart'
 class LocalUvcDevice {
   const LocalUvcDevice({
     required this.index,
+    required this.id,
     required this.name,
     required this.width,
     required this.height,
   });
 
   final int index;
+  final String id;
   final String name;
   final int width;
   final int height;
@@ -23,6 +25,7 @@ class LocalUvcDevice {
   factory LocalUvcDevice.fromJson(Map<String, dynamic> json) {
     return LocalUvcDevice(
       index: json['index'] as int,
+      id: json['id'] as String? ?? '',
       name: json['name'] as String? ?? 'Video input',
       width: json['width'] as int? ?? 0,
       height: json['height'] as int? ?? 0,
@@ -99,7 +102,15 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       if (raw == null || raw.isEmpty) { await refresh(); return; }
       final saved = jsonDecode(raw) as Map<String, dynamic>;
       await refresh();
-      final matches = devices.where((d) => d.name == saved['device']).toList();
+      final savedId = saved['device_id'] as String?;
+      var matches = savedId == null || savedId.isEmpty
+          ? <LocalUvcDevice>[]
+          : devices.where((d) => d.id == savedId).toList();
+      // Older saved preferences did not include a device ID. Fall back only
+      // when the display name identifies exactly one enumerated device.
+      if (matches.length != 1) {
+        matches = devices.where((d) => d.name == saved['device']).toList();
+      }
       if (matches.length != 1 || _disposed) return;
       await selectDevice(matches.single);
       final modes = formats.where((f) => f.key == saved['format']).toList();
@@ -118,7 +129,10 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     if (device == null || format == null) return;
     try {
       await savePreference?.call(jsonEncode({
-        'enabled': enabled, 'device': device.name, 'format': format.key,
+        'enabled': enabled,
+        'device_id': device.id,
+        'device': device.name,
+        'format': format.key,
       }));
     } catch (e) {
       debugPrint('Failed to save UVC preference: $e');

@@ -1802,8 +1802,14 @@ pub fn local_uvc_list() -> String {
                     .into_iter()
                     .enumerate()
                     .map(|(index, camera)| {
+                        let device_id = scrap::camera::Cameras::get_camera_id(index)
+                            .unwrap_or_else(|e| {
+                                log::warn!("Failed to get stable UVC device ID: {e}");
+                                String::new()
+                            });
                         json!({
                             "index": index,
+                            "id": device_id,
                             "name": camera.name,
                             "width": camera.width,
                             "height": camera.height,
@@ -2801,7 +2807,13 @@ pub mod sessions {
             session.capture_displays(vec![], vec![], vec![]);
         } else if handler.local_uvc_video_paused {
             handler.local_uvc_video_paused = false;
-            let mut displays: Vec<i32> = handler.displays.iter().map(|d| *d as i32).collect();
+            let mut displays: Vec<i32> = if handler.displays.contains(&usize::MAX) {
+                // kAllDisplayValue (-1) is stored as usize::MAX. Re-subscribe
+                // each real monitor rather than sending the invalid sentinel.
+                (0..pi.displays.len()).map(|display| display as i32).collect()
+            } else {
+                handler.displays.iter().map(|display| *display as i32).collect()
+            };
             if displays.is_empty() { displays.push(pi.current_display as i32); }
             let was_recording = capture.recording_requested.swap(false, Ordering::Relaxed);
             *capture.recording_context.lock().unwrap() = None;
