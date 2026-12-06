@@ -2127,15 +2127,18 @@ fn local_uvc_start_inner(
                                 local_recorder = None;
                                 recorder_session = None;
                             }
-                            if let Some(recorder) = local_recorder.as_mut() {
-                                if let Err(e) = recorder.write_frame(&buffer) {
-                                    log::error!("Local UVC recording stopped: {e}");
-                                    local_recorder = None;
-                                    thread_recording_requested.store(false, Ordering::Relaxed);
-                                    if let Some(sid) = recorder_session.take() {
-                                        if let Some(session) = sessions::get_session_by_session_id(&sid) {
-                                            session.ui_handler.update_record_status(false);
-                                        }
+                            let recording_error = local_recorder
+                                .as_mut()
+                                .and_then(|recorder| recorder.write_frame(&buffer).err());
+                            if let Some(e) = recording_error {
+                                log::error!("Local UVC recording stopped: {e}");
+                                // Drop the recorder outside its mutable borrow so its muxer
+                                // can finalize the file cleanly.
+                                local_recorder.take();
+                                thread_recording_requested.store(false, Ordering::Relaxed);
+                                if let Some(sid) = recorder_session.take() {
+                                    if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                                        session.ui_handler.update_record_status(false);
                                     }
                                 }
                             }
