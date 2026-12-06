@@ -55,6 +55,18 @@ lazy_static::lazy_static! {
     static ref GLOBAL_EVENT_STREAM: RwLock<HashMap<String, StreamSink<String>>> = Default::default(); // rust to dart event channel
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct LocalUvcCapture {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+lazy_static::lazy_static! {
+    static ref LOCAL_UVC_CAPTURE: std::sync::Mutex<Option<LocalUvcCapture>> =
+        std::sync::Mutex::new(None);
+}
+
 #[cfg(target_os = "windows")]
 lazy_static::lazy_static! {
     pub static ref TEXTURE_RGBA_RENDERER_PLUGIN: Result<Library, LibError> = load_plugin_in_app_path("texture_rgba_renderer_plugin.dll");
@@ -1771,6 +1783,199 @@ pub fn session_set_size(session_id: SessionID, display: usize, width: usize, hei
             break;
         }
     }
+}
+
+
+/// Enumerate local video input devices for the UVC preview in the desktop client.
+pub fn local_uvc_list() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        match scrap::camera::Cameras::all_info() {
+            Ok(cameras) => {
+                let devices: Vec<_> = cameras
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, camera)| {
+                        json!({
+                            "index": index,
+                            "name": camera.name,
+                            "width": camera.width,
+                            "height": camera.height,
+                        })
+                    })
+                    .collect();
+                serde_json::to_string(&devices).unwrap_or_else(|_| "[]".to_owned())
+            }
+            Err(e) => {
+                log::warn!("Failed to enumerate local UVC devices: {e}");
+                "[]".to_owned()
+            }
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        "[]".to_owned()
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn stop_local_uvc_capture() {
+    let capture = LOCAL_UVC_CAPTURE.lock().unwrap().take();
+    if let Some(mut capture) = capture {
+        capture.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = capture.thread.take() {
+            if thread.join().is_err() {
+                log::warn!("Local UVC capture thread panicked while stopping");
+            }
+        }
+    }
+}
+
+/// Start local UVC capture and push frames directly into a Flutter RGBA texture.
+pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use scrap::{TraitCapturer, TraitPixelBuffer};
+
+        if texture_ptr == 0 {
+            bail!("Invalid local UVC texture pointer");
+        }
+        stop_local_uvc_capture();
+
+        let on_rgba = match &*TEXTURE_RGBA_RENDERER_PLUGIN {
+            Ok(lib) => unsafe {
+                lib.symbol::<FlutterRgbaRendererPluginOnRgba>(
+                    "FlutterRgbaRendererPluginOnRgba",
+                )
+                .map(|symbol| *symbol)
+            }
+            .map_err(|e| anyhow!("Failed to load Flutter texture renderer entry point: {e}"))?,
+            Err(e) => bail!("Failed to load Flutter texture renderer plugin: {e}"),
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let thread = std::thread::Builder::new()
+            .name("local-uvc-capture".to_owned())
+            .spawn(move || {
+                let mut capturer = match scrap::camera::Cameras::get_capturer(index) {
+                    Ok(capturer) => capturer,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let mut ready_tx = Some(ready_tx);
+                let mut bgra = Vec::<u8>::new();
+
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match capturer.frame(std::time::Duration::from_millis(100)) {
+                        Ok(scrap::Frame::PixelBuffer(buffer)) => {
+                            let width = buffer.width();
+                            let height = buffer.height();
+                            let Some(byte_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Err("Invalid UVC frame dimensions".to_owned()));
+                                }
+                                return;
+                            };
+                            let data = buffer.data();
+                            if width == 0 || height == 0 || data.len() < byte_len {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Err("Invalid UVC frame buffer".to_owned()));
+                                }
+                                return;
+                            }
+                            if width > i32::MAX as usize || height > i32::MAX as usize || byte_len > i32::MAX as usize {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Err("UVC frame is too large".to_owned()));
+                                }
+                                return;
+                            }
+
+                            // Flutter's desktop pixel-buffer texture expects BGRA. nokhwa
+                            // currently supplies RGBA from CameraCapturer, so swap R/B once.
+                            bgra.resize(byte_len, 0);
+                            for (src, dst) in data[..byte_len]
+                                .chunks_exact(4)
+                                .zip(bgra.chunks_exact_mut(4))
+                            {
+                                dst[0] = src[2];
+                                dst[1] = src[1];
+                                dst[2] = src[0];
+                                dst[3] = src[3];
+                            }
+
+                            unsafe {
+                                on_rgba(
+                                    texture_ptr as *mut c_void,
+                                    bgra.as_ptr(),
+                                    bgra.len() as c_int,
+                                    width as c_int,
+                                    height as c_int,
+                                    4,
+                                );
+                            }
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                        Ok(scrap::Frame::Texture(_)) => {
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(Err(
+                                    "UVC capture returned an unsupported GPU texture".to_owned(),
+                                ));
+                            }
+                            return;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => {
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(Err(e.to_string()));
+                                return;
+                            }
+                            log::warn!("Local UVC frame capture failed: {e}");
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                }
+            })
+            .map_err(|e| anyhow!("Failed to start local UVC capture thread: {e}"))?;
+
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Ok(())) => {
+                *LOCAL_UVC_CAPTURE.lock().unwrap() = Some(LocalUvcCapture {
+                    stop,
+                    thread: Some(thread),
+                });
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = thread.join();
+                bail!("Failed to start local UVC capture: {e}");
+            }
+            Err(e) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = thread.join();
+                bail!("Timed out waiting for the first UVC frame: {e}");
+            }
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (index, texture_ptr);
+        bail!("Local UVC preview is only supported on desktop");
+    }
+}
+
+/// Stop local UVC capture before its Flutter texture is destroyed.
+pub fn local_uvc_stop() {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    stop_local_uvc_capture();
 }
 
 #[inline]
