@@ -721,6 +721,7 @@ class _RemotePageState extends State<RemotePage>
           id: widget.id,
           ffi: _ffi,
           state: widget.toolbarState,
+          localUvcPreview: _localUvcPreview,
           onEnterOrLeaveImageSetter: (id, func) {
             _instanceIdOnEnterOrLeaveImage4Toolbar = id;
             _onEnterOrLeaveImage4Toolbar = func;
@@ -1000,21 +1001,6 @@ class _RemotePageState extends State<RemotePage>
         ),
       )
     ];
-
-    if (isWindows) {
-      final currentDisplay = _ffi.ffiModel.pi.currentDisplay;
-      final displayCount = _ffi.ffiModel.pi.getCurDisplays().length;
-      final canUseLocalUvc =
-          currentDisplay != kAllDisplayValue || displayCount <= 1;
-      paints.add(Positioned(
-        top: 10,
-        left: 10,
-        child: LocalUvcPreviewButton(
-          model: _localUvcPreview,
-          enabled: canUseLocalUvc,
-        ),
-      ));
-    }
 
     if (!_ffi.canvasModel.cursorEmbedded) {
       // The HDMI capture already contains the host cursor; avoid drawing the
