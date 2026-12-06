@@ -197,16 +197,19 @@ class LocalUvcPreviewModel extends ChangeNotifier {
           if (!_disposed) notifyListeners();
           return;
         }
-      } else if (_resumeAfterDisconnect && _preferredDeviceId.isNotEmpty) {
-        for (final device in devices) {
-          if (device.id == _preferredDeviceId) {
-            nextDevice = device;
-            break;
+      } else if (_resumeAfterDisconnect) {
+        final matches = devices.where((device) {
+          if (_preferredDeviceId.isNotEmpty) {
+            return device.id == _preferredDeviceId;
           }
-        }
-        // Do not silently switch to another camera while recovering the
-        // previously selected physical device.
-        if (nextDevice == null) {
+          return _preferredDeviceName.isNotEmpty &&
+              device.name == _preferredDeviceName;
+        }).toList();
+        // Fall back to a display name only when it uniquely identifies the
+        // device. Never silently switch to a different camera.
+        if (matches.length == 1) {
+          nextDevice = matches.single;
+        } else {
           if (!_disposed) notifyListeners();
           return;
         }
@@ -251,9 +254,15 @@ class LocalUvcPreviewModel extends ChangeNotifier {
           formats = [];
         }
       }
-      if (_resumeAfterDisconnect && !isActive) {
+      final isPreferredDevice = _preferredDeviceId.isNotEmpty
+          ? nextDevice.id == _preferredDeviceId
+          : (_preferredDeviceName.isNotEmpty &&
+              nextDevice.name == _preferredDeviceName &&
+              devices.where((device) =>
+                  device.name == _preferredDeviceName).length == 1);
+      if (_resumeAfterDisconnect && !isActive && isPreferredDevice) {
         final format = selectedFormat;
-        if (format != null && nextDevice.id == _preferredDeviceId) {
+        if (format != null) {
           await start(nextDevice, format: format);
         }
       }
