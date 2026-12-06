@@ -1941,7 +1941,7 @@ impl LocalUvcRecorder {
     }
 
     fn write_frame(&mut self, frame: &scrap::PixelBuffer) -> ResultType<()> {
-        use scrap::{codec::EncoderApi, TraitPixelBuffer};
+        use scrap::TraitPixelBuffer;
         scrap::convert_to_yuv(
             frame,
             self.encoder.yuvfmt(),
@@ -2295,7 +2295,11 @@ pub fn local_uvc_record_screen(id: &SessionID, start: bool) -> bool {
     let Some(capture) = capture_guard.as_mut() else { return false; };
     if capture.owner.as_ref() != Some(id) { return false; }
     if start {
-        let peer_id = session.lc.read().unwrap().id.clone();
+        let Some(peer_id) =
+            sessions::get_peer_id_by_session_id(id, ConnType::DEFAULT_CONN)
+        else {
+            return false;
+        };
         *capture.recording_context.lock().unwrap() = Some((id.clone(), peer_id));
         capture.recording_requested.store(true, Ordering::Relaxed);
     } else {
