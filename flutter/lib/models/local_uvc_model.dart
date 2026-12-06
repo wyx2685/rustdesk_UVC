@@ -96,6 +96,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   bool _refreshingDevices = false;
   bool _resumeAfterDisconnect = false;
   String _preferredDeviceId = '';
+  String _preferredDeviceName = '';
   String? _preferredFormatKey;
 
   bool _restored = false;
@@ -131,13 +132,16 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   Future<void> _savePreference(bool enabled) async {
     final device = selectedDevice;
     final format = selectedFormat;
-    if (device == null || format == null) return;
+    final deviceId = device?.id ?? _preferredDeviceId;
+    final deviceName = device?.name ?? _preferredDeviceName;
+    final formatKey = format?.key ?? _preferredFormatKey;
+    if ((deviceId.isEmpty && deviceName.isEmpty) || formatKey == null) return;
     try {
       await savePreference?.call(jsonEncode({
         'enabled': enabled,
-        'device_id': device.id,
-        'device': device.name,
-        'format': format.key,
+        'device_id': deviceId,
+        'device': deviceName,
+        'format': formatKey,
       }));
     } catch (e) {
       debugPrint('Failed to save UVC preference: $e');
@@ -417,6 +421,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       selectedDevice = device;
       selectedFormat = chosenFormat;
       _preferredDeviceId = device.id;
+      _preferredDeviceName = device.name;
       _preferredFormatKey = chosenFormat.key;
       _resumeAfterDisconnect = true;
       isActive = true;
@@ -536,17 +541,21 @@ class LocalUvcPreviewModel extends ChangeNotifier {
 
   Future<void> stop() async {
     _resumeAfterDisconnect = false;
-    _preferredDeviceId = '';
-    _preferredFormatKey = null;
     _deviceMonitorTimer?.cancel();
     _deviceMonitorTimer = null;
     await _stopCapture(exitUvcMode: true);
     await _savePreference(false);
+    _preferredDeviceId = '';
+    _preferredDeviceName = '';
+    _preferredFormatKey = null;
   }
 
   Future<void> disposePreview() async {
     if (_disposed) return;
     _resumeAfterDisconnect = false;
+    _preferredDeviceId = '';
+    _preferredDeviceName = '';
+    _preferredFormatKey = null;
     _deviceMonitorTimer?.cancel();
     _deviceMonitorTimer = null;
     await _stopCapture(exitUvcMode: true);
