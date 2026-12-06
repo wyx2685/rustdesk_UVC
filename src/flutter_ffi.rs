@@ -2373,6 +2373,9 @@ pub fn local_uvc_start(index: usize, texture_ptr: usize) -> String {
 pub fn local_uvc_stop() {
     super::flutter::local_uvc_stop();
 }
+pub fn local_uvc_frame_count() -> usize {
+    super::flutter::local_uvc_frame_count()
+}
 
 pub fn session_register_pixelbuffer_texture(
     session_id: SessionID,
