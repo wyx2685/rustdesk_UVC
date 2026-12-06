@@ -92,6 +92,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   int _lastFrameCount = 0;
   DateTime? _lastFpsSampleAt;
   Timer? _fpsTimer;
+  Timer? _deviceMonitorTimer;
+  bool _refreshingDevices = false;
 
   bool _restored = false;
   Future<void> restorePreference() async {
@@ -140,67 +142,102 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
-    if (_disposed) return;
-    final previousIndex = selectedDevice?.index;
-    final previousFormatKey = selectedFormat?.key;
+    if (_disposed || _refreshingDevices) return;
+    _refreshingDevices = true;
     try {
-      final raw = await bind.localUvcList();
-      final values = jsonDecode(raw) as List<dynamic>;
-      devices = values
-          .map((value) =>
-              LocalUvcDevice.fromJson(value as Map<String, dynamic>))
-          .toList(growable: false);
-    } catch (e) {
-      debugPrint('Failed to enumerate local UVC devices: $e');
-      if (!_disposed) notifyListeners();
-      return;
-    }
-    if (_disposed) return;
-
-    LocalUvcDevice? nextDevice;
-    for (final device in devices) {
-      if (device.index == previousIndex) {
-        nextDevice = device;
-        break;
+      final previousDevice = selectedDevice;
+      final previousDeviceId = previousDevice?.id ?? '';
+      final previousIndex = previousDevice?.index;
+      final previousFormatKey = selectedFormat?.key;
+      try {
+        final raw = await bind.localUvcList();
+        final values = jsonDecode(raw) as List<dynamic>;
+        devices = values
+            .map((value) =>
+                LocalUvcDevice.fromJson(value as Map<String, dynamic>))
+            .toList(growable: false);
+      } catch (e) {
+        debugPrint('Failed to enumerate local UVC devices: $e');
+        if (!_disposed) notifyListeners();
+        return;
       }
-    }
-    nextDevice ??= devices.isEmpty ? null : devices.first;
+      if (_disposed) return;
 
-    if (nextDevice == null) {
-      if (isActive) await _stopCapture(exitUvcMode: true);
-      selectedDevice = null;
-      selectedFormat = null;
-      formats = [];
-      if (!_disposed) notifyListeners();
-      return;
-    }
+      LocalUvcDevice? nextDevice;
+      if (previousDevice != null) {
+        // Windows Media Foundation IDs identify the physical device across
+        // enumeration changes. Never treat a different camera at the same
+        // index as the selected device after unplug/reorder.
+        for (final device in devices) {
+          final matches = previousDeviceId.isNotEmpty
+              ? device.id == previousDeviceId
+              : device.index == previousIndex;
+          if (matches) {
+            nextDevice = device;
+            break;
+          }
+        }
+        if (nextDevice == null) {
+          if (isActive) await _stopCapture(exitUvcMode: true);
+          selectedDevice = null;
+          selectedFormat = null;
+          formats = [];
+          if (!_disposed) notifyListeners();
+          return;
+        }
+      } else {
+        nextDevice = devices.isEmpty ? null : devices.first;
+      }
 
-    final sameDevice = previousIndex == nextDevice.index;
-    selectedDevice = nextDevice;
-    try {
-      await _loadFormats(
-        nextDevice,
-        preserveKey: sameDevice ? previousFormatKey : null,
-      );
-    } catch (e) {
-      debugPrint('Failed to enumerate UVC modes: $e');
-      if (!sameDevice) {
+      if (nextDevice == null) {
+        if (isActive) await _stopCapture(exitUvcMode: true);
         selectedDevice = null;
         selectedFormat = null;
         formats = [];
+        if (!_disposed) notifyListeners();
+        return;
       }
-    }
-    if (isActive &&
-        (selectedFormat == null ||
-            !sameDevice ||
-            selectedFormat!.key != previousFormatKey)) {
-      if (selectedFormat == null) {
-        await _stopCapture(exitUvcMode: true);
-      } else {
-        await start(nextDevice, format: selectedFormat);
+
+      final sameDevice = previousDevice != null &&
+          (previousDeviceId.isNotEmpty
+              ? nextDevice.id == previousDeviceId
+              : nextDevice.index == previousIndex);
+      selectedDevice = nextDevice;
+
+      // Device polling is intentionally lightweight while streaming: querying
+      // supported modes can reopen the camera backend and disturb capture.
+      if (isActive && sameDevice) {
+        if (!_disposed) notifyListeners();
+        return;
       }
+
+      try {
+        await _loadFormats(
+          nextDevice,
+          preserveKey: sameDevice ? previousFormatKey : null,
+        );
+      } catch (e) {
+        debugPrint('Failed to enumerate UVC modes: $e');
+        if (!sameDevice) {
+          selectedDevice = null;
+          selectedFormat = null;
+          formats = [];
+        }
+      }
+      if (isActive &&
+          (selectedFormat == null ||
+              !sameDevice ||
+              selectedFormat!.key != previousFormatKey)) {
+        if (selectedFormat == null) {
+          await _stopCapture(exitUvcMode: true);
+        } else {
+          await start(nextDevice, format: selectedFormat);
+        }
+      }
+      if (!_disposed) notifyListeners();
+    } finally {
+      _refreshingDevices = false;
     }
-    if (!_disposed) notifyListeners();
   }
 
   Future<void> _loadFormats(
@@ -355,6 +392,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       await onEnterUvcMode?.call();
       await _savePreference(true);
       await _startFpsMonitor();
+      _startDeviceMonitor();
     } catch (_) {
       _fpsTimer?.cancel();
       _fpsTimer = null;
@@ -381,6 +419,15 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       await onExitUvcMode?.call();
       rethrow;
     }
+  }
+
+  void _startDeviceMonitor() {
+    _deviceMonitorTimer?.cancel();
+    _deviceMonitorTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!_disposed && isActive && !_refreshingDevices) {
+        unawaited(refresh());
+      }
+    });
   }
 
   Future<void> _startFpsMonitor() async {
@@ -420,6 +467,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   Future<void> _stopCapture({required bool exitUvcMode}) async {
     if (_textureKey < 0) return;
 
+    _deviceMonitorTimer?.cancel();
+    _deviceMonitorTimer = null;
     _fpsTimer?.cancel();
     _fpsTimer = null;
     _lastFpsSampleAt = null;
