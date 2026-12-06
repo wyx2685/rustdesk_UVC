@@ -10,6 +10,8 @@ on:
       - src/flutter_ffi.rs
       - src/flutter.rs
       - flutter/lib/models/local_uvc_model.dart
+      - flutter/lib/desktop/widgets/remote_toolbar.dart
+      - flutter/lib/desktop/pages/remote_page.dart
       - .github/workflows/bridge.yml
       - .github/workflows/windows-x64-portable.yml
 
