@@ -78,15 +78,19 @@ class LocalUvcPreviewModel extends ChangeNotifier {
 
     // Keep the remote quality override in place when switching between local
     // capture devices; only enter UVC mode once for the whole preview session.
-    if (_textureKey >= 0) {
+    final hadCapture = _textureKey >= 0;
+    if (hadCapture) {
       await _stopCapture(exitUvcMode: false);
-    } else {
-      await onEnterUvcMode?.call();
     }
 
     final key = bind.getNextTextureKey();
     var textureCreated = false;
+    var nativeStarted = false;
     try {
+      if (!hadCapture) {
+        await onEnterUvcMode?.call();
+      }
+
       final id = await _renderer.createTexture(key);
       if (id < 0) {
         throw StateError('Failed to create the UVC preview texture');
@@ -100,6 +104,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       final error =
           await bind.localUvcStart(index: device.index, texturePtr: ptr);
       if (error.isNotEmpty) throw StateError(error);
+      nativeStarted = true;
 
       _textureKey = key;
       textureId = id;
@@ -108,11 +113,28 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       notifyListeners();
       await _startFpsMonitor();
     } catch (_) {
+      _fpsTimer?.cancel();
+      _fpsTimer = null;
+      if (nativeStarted) {
+        try {
+          await bind.localUvcStop();
+        } catch (e) {
+          debugPrint('Failed to stop UVC after preview startup error: $e');
+        }
+      }
+      if (_textureKey == key) {
+        _textureKey = -1;
+        textureId = -1;
+        selectedDevice = null;
+        isActive = false;
+        if (!_disposed) notifyListeners();
+      }
       if (textureCreated) {
+        await Future.delayed(const Duration(milliseconds: 100));
         await _renderer.closeTexture(key);
       }
-      await onExitUvcMode?.call();
       onFpsChanged?.call(null);
+      await onExitUvcMode?.call();
       rethrow;
     }
   }
