@@ -2,9 +2,6 @@ name: Windows x64 Portable Build
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - ci/windows-x64-portable
 
 permissions:
   contents: read
