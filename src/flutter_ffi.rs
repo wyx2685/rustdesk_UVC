@@ -2355,18 +2355,22 @@ pub fn session_next_rgba(session_id: SessionID, display: usize) -> SyncReturn<()
 }
 
 
-pub async fn local_uvc_list() -> String {
+// These operations are synchronous on the Rust side. FRB v1 exposes plain
+// Rust functions as Dart Futures by dispatching them through its task handler.
+// Declaring them async here makes the generated Rust wrapper pass the Future
+// itself to IntoIntoDart, which is unsupported by the pinned FRB 1.80.1 codegen.
+pub fn local_uvc_list() -> String {
     super::flutter::local_uvc_list()
 }
 
-pub async fn local_uvc_start(index: usize, texture_ptr: usize) -> String {
+pub fn local_uvc_start(index: usize, texture_ptr: usize) -> String {
     match super::flutter::local_uvc_start(index, texture_ptr) {
         Ok(()) => String::new(),
         Err(e) => e.to_string(),
     }
 }
 
-pub async fn local_uvc_stop() {
+pub fn local_uvc_stop() {
     super::flutter::local_uvc_stop();
 }
 
