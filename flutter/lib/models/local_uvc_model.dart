@@ -184,8 +184,13 @@ class LocalUvcPreviewButton extends StatelessWidget {
             } else if (value == -2) {
               unawaited(model.refresh());
             } else if (value >= 0) {
-              final device =
-                  model.devices.where((item) => item.index == value).firstOrNull;
+              LocalUvcDevice? device;
+              for (final item in model.devices) {
+                if (item.index == value) {
+                  device = item;
+                  break;
+                }
+              }
               if (device != null) unawaited(_start(context, device));
             }
           },
