@@ -152,9 +152,13 @@ class _RemotePageState extends State<RemotePage>
   @override
   void initState() {
     super.initState();
-    _localUvcPreview = LocalUvcPreviewModel();
-    unawaited(_localUvcPreview.refresh());
     _ffi = FFI(widget.sessionId);
+    _localUvcPreview = LocalUvcPreviewModel(
+      onEnterUvcMode: _ffi.qualityMonitorModel.enterUvcMode,
+      onExitUvcMode: _ffi.qualityMonitorModel.exitUvcMode,
+      onFpsChanged: _ffi.qualityMonitorModel.updateLocalUvcFps,
+    );
+    unawaited(_localUvcPreview.refresh());
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
