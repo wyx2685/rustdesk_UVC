@@ -593,38 +593,31 @@ class QualityMonitor extends StatelessWidget {
                   color: MyTheme.canvasColor.withAlpha(150),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _row("Speed", qualityMonitorModel.isUvcMode
-                          ? '-'
-                          : qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
-                      _row(
-                          "Delay",
-                          qualityMonitorModel.isUvcMode
-                              ? '-'
-                              : "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
-                          rightColor: Colors.green),
-                      _row(
-                          "Target Bitrate",
-                          qualityMonitorModel.isUvcMode
-                              ? '-'
-                              : "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
-                      _row(
-                          qualityMonitorModel.isUvcMode ? "Source" : "Codec",
-                          qualityMonitorModel.isUvcMode
-                              ? 'Local UVC'
-                              : qualityMonitorModel.data.codecFormat ?? '-'),
-                      _row(
-                          qualityMonitorModel.isUvcMode ? "Pixel Format" : "Chroma",
-                          qualityMonitorModel.isUvcMode
-                              ? 'RGBA'
-                              : qualityMonitorModel.data.chroma ?? '-'),
-                      if (!qualityMonitorModel.isUvcMode &&
-                          qualityMonitorModel.webrtcTransport != null)
-                        _row("Transport",
-                            qualityMonitorModel.webrtcTransport!),
-                    ],
+                    children: qualityMonitorModel.isUvcMode
+                        ? [
+                            _row("Capture FPS",
+                                qualityMonitorModel.data.fps ?? '-'),
+                            _row("Source", 'Local UVC'),
+                            _row("Pixel Format", 'RGBA'),
+                          ]
+                        : [
+                            _row("Speed", qualityMonitorModel.data.speed ?? '-'),
+                            _row("FPS", qualityMonitorModel.data.fps ?? '-'),
+                            // let delay be 0 if fps is 0
+                            _row(
+                                "Delay",
+                                "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
+                                rightColor: Colors.green),
+                            _row("Target Bitrate",
+                                "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
+                            _row("Codec",
+                                qualityMonitorModel.data.codecFormat ?? '-'),
+                            _row("Chroma",
+                                qualityMonitorModel.data.chroma ?? '-'),
+                            if (qualityMonitorModel.webrtcTransport != null)
+                              _row("Transport",
+                                  qualityMonitorModel.webrtcTransport!),
+                          ],
                   ),
                 )
               : const SizedBox.shrink()));
