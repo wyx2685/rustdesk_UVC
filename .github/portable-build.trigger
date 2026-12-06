@@ -1,1 +1,1 @@
-build-request: 2026-12-06-uvc-device-format-menu-68b2855
+build-request: 2026-12-06-master-uvc-canvas-alignment-9f47817
