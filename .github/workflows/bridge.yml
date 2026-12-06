@@ -83,6 +83,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
 
+      - name: Cache Bridge generator binaries
+        id: cache-bridge-tools
+        if: ${{ inputs.use-cache && steps.cache-bridge.outputs.cache-hit != 'true' }}
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3
+        with:
+          path: |
+            ~/.cargo/bin/cargo-expand
+            ~/.cargo/bin/flutter_rust_bridge_codegen
+          key: bridge-tools-${{ runner.os }}-rust-${{ env.RUST_VERSION }}-expand-${{ env.CARGO_EXPAND_VERSION }}-frb-${{ env.FLUTTER_RUST_BRIDGE_VERSION }}
+
       - name: Install flutter
         if: ${{ steps.cache-bridge.outputs.cache-hit != 'true' }}
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -95,8 +105,12 @@ jobs:
         if: ${{ steps.cache-bridge.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
-          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
-          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          if ! command -v cargo-expand >/dev/null 2>&1; then
+            cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          fi
+          if ! command -v flutter_rust_bridge_codegen >/dev/null 2>&1; then
+            cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          fi
           if [[ "${{ matrix.job.flutter-version }}" == "3.22.3" ]]; then
             # Default Flutter 3.22.3: extended_text 14 needs a newer Dart, so downgrade for resolution.
             sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
