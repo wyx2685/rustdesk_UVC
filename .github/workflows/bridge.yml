@@ -9,6 +9,10 @@ on:
       use-cache:
         type: boolean
         default: true
+      # Set false for builds that only consume the default Flutter 3.22.3 bridge.
+      include_flutter_344:
+        type: boolean
+        default: true
 
 env:
   CARGO_EXPAND_VERSION: "1.0.95"
@@ -21,27 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job:
-          # Default bridge for every platform still on Flutter 3.24.5 (generated with 3.22.3).
-          # Changing its flutter-version needs .github/patches/flutter_3.22_bridge_pubspec.lock.diff
-          # regenerated (see "Install flutter rust bridge deps").
-          - {
-              target: x86_64-unknown-linux-gnu,
-              os: ubuntu-22.04,
-              extra-build-args: "",
-              flutter-version: "3.22.3",
-              artifact-name: "bridge-artifact",
-            }
-          # Dedicated bridge for the Flutter 3.44 builds (Windows/macOS arm64, Linux riscv64); runs in parallel.
-          # Its lock comes from .github/patches/flutter_3.44_pubspec.lock.diff (see the header of
-          # apply_flutter_3.44_source_patches.sh before changing flutter-version).
-          - {
-              target: x86_64-unknown-linux-gnu,
-              os: ubuntu-22.04,
-              extra-build-args: "",
-              flutter-version: "3.44.9",
-              artifact-name: "bridge-artifact-flutter-3.44",
-            }
+        job: ${{ fromJSON(inputs.include_flutter_344 && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","extra-build-args":"","flutter-version":"3.22.3","artifact-name":"bridge-artifact"},{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","extra-build-args":"","flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","extra-build-args":"","flutter-version":"3.22.3","artifact-name":"bridge-artifact"}]') }}
     steps:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
