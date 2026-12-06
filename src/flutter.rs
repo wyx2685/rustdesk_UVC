@@ -59,6 +59,10 @@ lazy_static::lazy_static! {
 struct LocalUvcCapture {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    owner: Option<SessionID>,
+    screenshot_request: Arc<std::sync::Mutex<Option<SessionID>>>,
+    recording_requested: Arc<AtomicBool>,
+    recording_context: Arc<std::sync::Mutex<Option<(SessionID, String)>>>,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1866,6 +1870,75 @@ fn stop_local_uvc_capture() {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct LocalUvcRecorder {
+    encoder: scrap::codec::Encoder,
+    recorder: scrap::record::Recorder,
+    yuv: Vec<u8>,
+    mid_data: Vec<u8>,
+    started: std::time::Instant,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl LocalUvcRecorder {
+    fn new(width: usize, height: usize, peer_id: String) -> ResultType<Self> {
+        use scrap::codec::{Encoder, EncoderCfg};
+        use scrap::vpxcodec::{VpxEncoderConfig, VpxVideoCodecId};
+
+        if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+            bail!("UVC recording requires even frame dimensions");
+        }
+        let encoder = Encoder::new(
+            EncoderCfg::VPX(VpxEncoderConfig {
+                width: width as u32,
+                height: height as u32,
+                quality: 1.0,
+                codec: VpxVideoCodecId::VP8,
+                keyframe_interval: Some(240),
+            }),
+            false,
+        )?;
+        let recorder = scrap::record::Recorder::new(scrap::record::RecorderContext {
+            server: false,
+            id: peer_id,
+            dir: crate::ui_interface::video_save_directory(false),
+            display_idx: 0,
+            camera: true,
+            tx: None,
+        })?;
+        Ok(Self {
+            encoder,
+            recorder,
+            yuv: Vec::new(),
+            mid_data: Vec::new(),
+            started: std::time::Instant::now(),
+        })
+    }
+
+    fn write_frame(&mut self, frame: &scrap::PixelBuffer) -> ResultType<()> {
+        use scrap::codec::EncoderApi;
+        scrap::convert_to_yuv(
+            frame,
+            self.encoder.yuvfmt(),
+            &mut self.yuv,
+            &mut self.mid_data,
+        )?;
+        match self.encoder.encode_to_message(
+            scrap::EncodeInput::YUV(&self.yuv),
+            self.started.elapsed().as_millis() as i64,
+        ) {
+            Ok(encoded) => {
+                if let Some(union) = encoded.union.as_ref() {
+                    self.recorder.write_frame(union, frame.width(), frame.height())?;
+                }
+            }
+            Err(e) if e.is::<scrap::VpxNoOutput>() => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+}
+
 fn local_uvc_start_inner(
     index: usize,
     texture_ptr: usize,
@@ -1878,7 +1951,9 @@ fn local_uvc_start_inner(
         if texture_ptr == 0 {
             bail!("Invalid local UVC texture pointer");
         }
-        stop_local_uvc_capture();
+        if LOCAL_UVC_CAPTURE.lock().unwrap().is_some() {
+            bail!("Another UVC preview is already active in this client");
+        }
         LOCAL_UVC_FRAME_COUNT.store(0, Ordering::Relaxed);
 
         let on_rgba = match &*TEXTURE_RGBA_RENDERER_PLUGIN {
@@ -1894,6 +1969,14 @@ fn local_uvc_start_inner(
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
+        let screenshot_request =
+            Arc::new(std::sync::Mutex::new(None::<SessionID>));
+        let thread_screenshot_request = screenshot_request.clone();
+        let recording_requested = Arc::new(AtomicBool::new(false));
+        let thread_recording_requested = recording_requested.clone();
+        let recording_context =
+            Arc::new(std::sync::Mutex::new(None::<(SessionID, String)>));
+        let thread_recording_context = recording_context.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let thread = std::thread::Builder::new()
             .name("local-uvc-capture".to_owned())
@@ -1918,6 +2001,8 @@ fn local_uvc_start_inner(
                     }
                 };
                 let mut ready_tx = Some(ready_tx);
+                let mut local_recorder: Option<LocalUvcRecorder> = None;
+                let mut recorder_session: Option<SessionID> = None;
 
                 while !thread_stop.load(Ordering::Relaxed) {
                     match capturer.frame(std::time::Duration::from_millis(100)) {
@@ -1957,6 +2042,84 @@ fn local_uvc_start_inner(
                                     4,
                                 );
                             }
+
+                            // Copy a frame only when a screenshot is requested. Normal
+                            // 1080p60 preview therefore has no additional per-frame copy.
+                            if let Some(sid) = thread_screenshot_request.lock().unwrap().take() {
+                                let screenshot_data = data[..byte_len].to_vec();
+                                let screenshot_width = width as u32;
+                                let screenshot_height = height as u32;
+                                let _ = std::thread::Builder::new()
+                                    .name("local-uvc-screenshot".to_owned())
+                                    .spawn(move || {
+                                        let result = (|| -> ResultType<Vec<u8>> {
+                                            let rgba = image::RgbaImage::from_raw(
+                                                screenshot_width,
+                                                screenshot_height,
+                                                screenshot_data,
+                                            ).ok_or_else(|| anyhow!("Invalid UVC screenshot frame"))?;
+                                            let mut cursor = std::io::Cursor::new(Vec::new());
+                                            image::DynamicImage::ImageRgba8(rgba)
+                                                .write_to(&mut cursor, image::ImageOutputFormat::Png)?;
+                                            Ok(cursor.into_inner())
+                                        })();
+                                        let message = match result {
+                                            Ok(png) => {
+                                                crate::client::screenshot::set_screenshot(
+                                                    bytes::Bytes::from(png),
+                                                );
+                                                String::new()
+                                            }
+                                            Err(e) => e.to_string(),
+                                        };
+                                        if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                                            session.ui_handler.handle_screenshot_resp(
+                                                sid.to_string(),
+                                                message,
+                                            );
+                                        }
+                                    });
+                            }
+
+                            // Recording is opt-in. Encode only while the user is recording;
+                            // the normal UVC preview remains a direct RGBA texture path.
+                            let should_record =
+                                thread_recording_requested.load(Ordering::Relaxed);
+                            if should_record && local_recorder.is_none() {
+                                let context = thread_recording_context.lock().unwrap().clone();
+                                if let Some((sid, peer_id)) = context {
+                                    match LocalUvcRecorder::new(width, height, peer_id) {
+                                        Ok(recorder) => {
+                                            local_recorder = Some(recorder);
+                                            recorder_session = Some(sid);
+                                        }
+                                        Err(e) => {
+                                            log::error!("Failed to start local UVC recording: {e}");
+                                            thread_recording_requested.store(false, Ordering::Relaxed);
+                                            if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                                                session.ui_handler.update_record_status(false);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if !should_record && local_recorder.is_some() {
+                                // Dropping Recorder finalizes the current WebM file.
+                                local_recorder = None;
+                                recorder_session = None;
+                            }
+                            if let Some(recorder) = local_recorder.as_mut() {
+                                if let Err(e) = recorder.write_frame(&buffer) {
+                                    log::error!("Local UVC recording stopped: {e}");
+                                    local_recorder = None;
+                                    thread_recording_requested.store(false, Ordering::Relaxed);
+                                    if let Some(sid) = recorder_session.take() {
+                                        if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                                            session.ui_handler.update_record_status(false);
+                                        }
+                                    }
+                                }
+                            }
+
                             LOCAL_UVC_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
                             if let Some(tx) = ready_tx.take() {
                                 let _ = tx.send(Ok(()));
@@ -1991,6 +2154,10 @@ fn local_uvc_start_inner(
                 *LOCAL_UVC_CAPTURE.lock().unwrap() = Some(LocalUvcCapture {
                     stop,
                     thread: Some(thread),
+                    owner: None,
+                    screenshot_request,
+                    recording_requested,
+                    recording_context,
                 });
                 Ok(())
             }
@@ -2050,6 +2217,80 @@ pub fn local_uvc_frame_count() -> usize {
 pub fn local_uvc_stop() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     stop_local_uvc_capture();
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn local_uvc_take_screenshot(id: &SessionID) -> bool {
+    let Some(session) = sessions::get_session_by_session_id(id) else { return false; };
+    let is_owner = session
+        .ui_handler
+        .session_handlers
+        .read()
+        .unwrap()
+        .get(id)
+        .is_some_and(|handler| handler.local_uvc_video_paused);
+    if !is_owner { return false; }
+
+    let capture_guard = LOCAL_UVC_CAPTURE.lock().unwrap();
+    let Some(capture) = capture_guard.as_ref() else { return false; };
+    if capture.owner.as_ref() != Some(id) { return false; }
+    let mut pending = capture.screenshot_request.lock().unwrap();
+    if pending.is_none() {
+        *pending = Some(id.clone());
+    }
+    true
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn local_uvc_take_screenshot(_id: &SessionID) -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn local_uvc_record_screen(id: &SessionID, start: bool) -> bool {
+    let Some(session) = sessions::get_session_by_session_id(id) else { return false; };
+    let is_owner = session
+        .ui_handler
+        .session_handlers
+        .read()
+        .unwrap()
+        .get(id)
+        .is_some_and(|handler| handler.local_uvc_video_paused);
+    if !is_owner { return false; }
+
+    let mut capture_guard = LOCAL_UVC_CAPTURE.lock().unwrap();
+    let Some(capture) = capture_guard.as_mut() else { return false; };
+    if capture.owner.as_ref() != Some(id) { return false; }
+    if start {
+        let peer_id = session.lc.read().unwrap().id.clone();
+        *capture.recording_context.lock().unwrap() = Some((id.clone(), peer_id));
+        capture.recording_requested.store(true, Ordering::Relaxed);
+    } else {
+        capture.recording_requested.store(false, Ordering::Relaxed);
+        *capture.recording_context.lock().unwrap() = None;
+    }
+    drop(capture_guard);
+    session.ui_handler.update_record_status(start);
+    true
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn local_uvc_record_screen(_id: &SessionID, _start: bool) -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn local_uvc_is_recording(id: &SessionID) -> bool {
+    let capture_guard = LOCAL_UVC_CAPTURE.lock().unwrap();
+    capture_guard.as_ref().is_some_and(|capture| {
+        capture.owner.as_ref() == Some(id)
+            && capture.recording_requested.load(Ordering::Relaxed)
+    })
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn local_uvc_is_recording(_id: &SessionID) -> bool {
+    false
 }
 
 #[inline]
@@ -2507,13 +2748,23 @@ pub mod sessions {
         }
     }
 
-    /// Pause only video; never change persistent quality or audio settings.
+    /// Pause only remote video for a single-UI-session connection. Audio and
+    /// the rest of the RustDesk session remain untouched.
     pub fn set_local_uvc_video_paused(id: &SessionID, paused: bool) -> bool {
         let Some(session) = get_session_by_session_id(id) else { return false; };
         let pi = session.ui_handler.peer_info.read().unwrap().clone();
         if get_version_number(&pi.version) < get_version_number("1.5.0") {
             return false;
         }
+
+        // This fork currently has one native UVC capture slot. Do not let a
+        // second remote window steal or stop the first window's capture.
+        let mut capture_guard = LOCAL_UVC_CAPTURE.lock().unwrap();
+        let Some(capture) = capture_guard.as_mut() else { return false; };
+        if capture.owner.is_some() && capture.owner.as_ref() != Some(id) {
+            return false;
+        }
+
         let mut handlers = session.ui_handler.session_handlers.write().unwrap();
         if paused && handlers.len() != 1 {
             return false;
@@ -2521,11 +2772,23 @@ pub mod sessions {
         let Some(handler) = handlers.get_mut(id) else { return false; };
         if paused {
             handler.local_uvc_video_paused = true;
+            capture.owner = Some(id.clone());
+            drop(handlers);
+            drop(capture_guard);
             session.capture_displays(vec![], vec![], vec![]);
         } else if handler.local_uvc_video_paused {
             handler.local_uvc_video_paused = false;
             let mut displays: Vec<i32> = handler.displays.iter().map(|d| *d as i32).collect();
             if displays.is_empty() { displays.push(pi.current_display as i32); }
+            let was_recording = capture.recording_requested.swap(false, Ordering::Relaxed);
+            *capture.recording_context.lock().unwrap() = None;
+            *capture.screenshot_request.lock().unwrap() = None;
+            capture.owner = None;
+            drop(handlers);
+            drop(capture_guard);
+            if was_recording {
+                session.ui_handler.update_record_status(false);
+            }
             session.capture_displays(vec![], vec![], displays.clone());
             for display in displays { session.refresh_video(display); }
         }

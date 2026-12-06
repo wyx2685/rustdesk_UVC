@@ -4031,7 +4031,9 @@ class RecordingModel with ChangeNotifier {
     final pi = parent.target?.ffiModel.pi;
     if (pi == null) return;
     bool value = !_start;
-    if (value) {
+    // UVC recording consumes local camera frames; refreshing the remote
+    // display here would restart the video subscription we deliberately paused.
+    if (value && parent.target?.qualityMonitorModel.isUvcMode != true) {
       await sessionRefreshVideo(sessionId, pi);
     }
     await bind.sessionRecordScreen(sessionId: sessionId, start: value);

@@ -324,6 +324,9 @@ pub fn session_refresh(session_id: SessionID, display: usize) {
 }
 
 pub fn session_take_screenshot(session_id: SessionID, display: usize) {
+    if flutter::local_uvc_take_screenshot(&session_id) {
+        return;
+    }
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
         s.take_screenshot(display as _, session_id.to_string());
     }
@@ -345,12 +348,18 @@ pub fn session_is_multi_ui_session(session_id: SessionID) -> SyncReturn<bool> {
 }
 
 pub fn session_record_screen(session_id: SessionID, start: bool) {
+    if flutter::local_uvc_record_screen(&session_id, start) {
+        return;
+    }
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.record_screen(start);
     }
 }
 
 pub fn session_get_is_recording(session_id: SessionID) -> SyncReturn<bool> {
+    if flutter::local_uvc_is_recording(&session_id) {
+        return SyncReturn(true);
+    }
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         SyncReturn(session.is_recording())
     } else {
