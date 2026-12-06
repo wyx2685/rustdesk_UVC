@@ -94,6 +94,9 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   Timer? _fpsTimer;
   Timer? _deviceMonitorTimer;
   bool _refreshingDevices = false;
+  bool _resumeAfterDisconnect = false;
+  String _preferredDeviceId = '';
+  String? _preferredFormatKey;
 
   bool _restored = false;
   Future<void> restorePreference() async {
@@ -178,10 +181,28 @@ class LocalUvcPreviewModel extends ChangeNotifier {
           }
         }
         if (nextDevice == null) {
-          if (isActive) await _stopCapture(exitUvcMode: true);
+          if (isActive) {
+            await _stopCapture(
+              exitUvcMode: true,
+              keepDeviceMonitor: _resumeAfterDisconnect,
+            );
+          }
           selectedDevice = null;
           selectedFormat = null;
           formats = [];
+          if (!_disposed) notifyListeners();
+          return;
+        }
+      } else if (_resumeAfterDisconnect && _preferredDeviceId.isNotEmpty) {
+        for (final device in devices) {
+          if (device.id == _preferredDeviceId) {
+            nextDevice = device;
+            break;
+          }
+        }
+        // Do not silently switch to another camera while recovering the
+        // previously selected physical device.
+        if (nextDevice == null) {
           if (!_disposed) notifyListeners();
           return;
         }
@@ -214,7 +235,9 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       try {
         await _loadFormats(
           nextDevice,
-          preserveKey: sameDevice ? previousFormatKey : null,
+          preserveKey: sameDevice
+              ? previousFormatKey
+              : (_resumeAfterDisconnect ? _preferredFormatKey : null),
         );
       } catch (e) {
         debugPrint('Failed to enumerate UVC modes: $e');
@@ -222,6 +245,12 @@ class LocalUvcPreviewModel extends ChangeNotifier {
           selectedDevice = null;
           selectedFormat = null;
           formats = [];
+        }
+      }
+      if (_resumeAfterDisconnect && !isActive) {
+        final format = selectedFormat;
+        if (format != null && nextDevice.id == _preferredDeviceId) {
+          await start(nextDevice, format: format);
         }
       }
       if (isActive &&
@@ -387,6 +416,9 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       textureId = id;
       selectedDevice = device;
       selectedFormat = chosenFormat;
+      _preferredDeviceId = device.id;
+      _preferredFormatKey = chosenFormat.key;
+      _resumeAfterDisconnect = true;
       isActive = true;
       notifyListeners();
       await onEnterUvcMode?.call();
@@ -424,7 +456,9 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   void _startDeviceMonitor() {
     _deviceMonitorTimer?.cancel();
     _deviceMonitorTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (!_disposed && isActive && !_refreshingDevices) {
+      if (!_disposed &&
+          (_resumeAfterDisconnect || isActive) &&
+          !_refreshingDevices) {
         unawaited(refresh());
       }
     });
@@ -464,11 +498,16 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> _stopCapture({required bool exitUvcMode}) async {
+  Future<void> _stopCapture({
+    required bool exitUvcMode,
+    bool keepDeviceMonitor = false,
+  }) async {
     if (_textureKey < 0) return;
 
-    _deviceMonitorTimer?.cancel();
-    _deviceMonitorTimer = null;
+    if (!keepDeviceMonitor) {
+      _deviceMonitorTimer?.cancel();
+      _deviceMonitorTimer = null;
+    }
     _fpsTimer?.cancel();
     _fpsTimer = null;
     _lastFpsSampleAt = null;
@@ -496,12 +535,20 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   }
 
   Future<void> stop() async {
+    _resumeAfterDisconnect = false;
+    _preferredDeviceId = '';
+    _preferredFormatKey = null;
+    _deviceMonitorTimer?.cancel();
+    _deviceMonitorTimer = null;
     await _stopCapture(exitUvcMode: true);
     await _savePreference(false);
   }
 
   Future<void> disposePreview() async {
     if (_disposed) return;
+    _resumeAfterDisconnect = false;
+    _deviceMonitorTimer?.cancel();
+    _deviceMonitorTimer = null;
     await _stopCapture(exitUvcMode: true);
     _disposed = true;
     super.dispose();
