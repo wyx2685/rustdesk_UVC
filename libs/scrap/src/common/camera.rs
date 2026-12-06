@@ -248,9 +248,10 @@ impl Cameras {
         fps: u32,
         pixel_format: &str,
     ) -> ResultType<Box<dyn TraitCapturer>> {
-        let frame_format = pixel_format
-            .parse::<FrameFormat>()
-            .map_err(|e| anyhow::anyhow!("Invalid UVC pixel format: {e}"))?;
+        let frame_format = match pixel_format.parse::<FrameFormat>() {
+            Ok(format) => format,
+            Err(e) => bail!("Invalid UVC pixel format: {e}"),
+        };
         let format = CameraFormat::new_from(width, height, frame_format, fps);
         Ok(Box::new(CameraCapturer::new_with_format(current, format)?))
     }

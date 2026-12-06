@@ -1821,7 +1821,7 @@ pub fn local_uvc_list() -> String {
 
 /// Enumerate supported UVC capture modes for a selected local device.
 pub fn local_uvc_formats(index: usize) -> String {
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         match scrap::camera::Cameras::get_camera_formats(index) {
             Ok(formats) => {
@@ -1844,7 +1844,7 @@ pub fn local_uvc_formats(index: usize) -> String {
             }
         }
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = index;
         "[]".to_owned()
@@ -1870,7 +1870,7 @@ fn local_uvc_start_inner(
     texture_ptr: usize,
     requested_format: Option<(u32, u32, u32, String)>,
 ) -> ResultType<()> {
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         use scrap::TraitPixelBuffer;
 
@@ -2005,10 +2005,10 @@ fn local_uvc_start_inner(
             }
         }
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = (index, texture_ptr, requested_format);
-        bail!("Local UVC preview is only supported on desktop");
+        bail!("Local UVC preview is only supported on Windows, Linux and macOS");
     }
 }
 
