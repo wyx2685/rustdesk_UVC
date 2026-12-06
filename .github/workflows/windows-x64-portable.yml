@@ -9,6 +9,8 @@ on:
       - build.py
       - src/flutter_ffi.rs
       - src/flutter.rs
+      - flutter/lib/models/local_uvc_model.dart
+      - .github/workflows/bridge.yml
       - .github/workflows/windows-x64-portable.yml
 
 permissions:
