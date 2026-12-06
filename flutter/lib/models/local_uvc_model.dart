@@ -34,6 +34,16 @@ class LocalUvcDevice {
 }
 
 class LocalUvcPreviewModel extends ChangeNotifier {
+  LocalUvcPreviewModel({
+    this.onEnterUvcMode,
+    this.onExitUvcMode,
+    this.onFpsChanged,
+  });
+
+  final Future<void> Function()? onEnterUvcMode;
+  final Future<void> Function()? onExitUvcMode;
+  final ValueChanged<double?>? onFpsChanged;
+
   final TextureRgbaRenderer _renderer = TextureRgbaRenderer();
 
   List<LocalUvcDevice> devices = [];
@@ -42,6 +52,10 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   int _textureKey = -1;
   bool isActive = false;
   bool _disposed = false;
+  bool _samplingFps = false;
+  int _lastFrameCount = 0;
+  DateTime? _lastFpsSampleAt;
+  Timer? _fpsTimer;
 
   Future<void> refresh() async {
     if (_disposed) return;
@@ -61,20 +75,30 @@ class LocalUvcPreviewModel extends ChangeNotifier {
 
   Future<void> start(LocalUvcDevice device) async {
     if (_disposed) throw StateError('UVC preview has already been disposed');
-    await stop();
 
-    final key = bind.getNextTextureKey();
-    final id = await _renderer.createTexture(key);
-    if (id < 0) {
-      throw StateError('Failed to create the UVC preview texture');
+    // Keep the remote quality override in place when switching between local
+    // capture devices; only enter UVC mode once for the whole preview session.
+    if (_textureKey >= 0) {
+      await _stopCapture(exitUvcMode: false);
+    } else {
+      await onEnterUvcMode?.call();
     }
 
+    final key = bind.getNextTextureKey();
+    var textureCreated = false;
     try {
+      final id = await _renderer.createTexture(key);
+      if (id < 0) {
+        throw StateError('Failed to create the UVC preview texture');
+      }
+      textureCreated = true;
+
       final ptr = await _renderer.getTexturePtr(key);
       if (ptr <= 0) {
         throw StateError('Failed to get the UVC preview texture pointer');
       }
-      final error = await bind.localUvcStart(index: device.index, texturePtr: ptr);
+      final error =
+          await bind.localUvcStart(index: device.index, texturePtr: ptr);
       if (error.isNotEmpty) throw StateError(error);
 
       _textureKey = key;
@@ -82,14 +106,58 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       selectedDevice = device;
       isActive = true;
       notifyListeners();
+      await _startFpsMonitor();
     } catch (_) {
-      await _renderer.closeTexture(key);
+      if (textureCreated) {
+        await _renderer.closeTexture(key);
+      }
+      await onExitUvcMode?.call();
+      onFpsChanged?.call(null);
       rethrow;
     }
   }
 
-  Future<void> stop() async {
+  Future<void> _startFpsMonitor() async {
+    _fpsTimer?.cancel();
+    _lastFrameCount = await bind.localUvcFrameCount();
+    _lastFpsSampleAt = DateTime.now();
+    _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      unawaited(_sampleFps());
+    });
+  }
+
+  Future<void> _sampleFps() async {
+    if (_samplingFps || !isActive || _disposed) return;
+    _samplingFps = true;
+    try {
+      final frameCount = await bind.localUvcFrameCount();
+      final now = DateTime.now();
+      final previousAt = _lastFpsSampleAt;
+      if (previousAt != null) {
+        final elapsedMicros =
+            now.difference(previousAt).inMicroseconds;
+        if (elapsedMicros > 0) {
+          final fps =
+              (frameCount - _lastFrameCount) * 1000000 / elapsedMicros;
+          onFpsChanged?.call(fps);
+        }
+      }
+      _lastFrameCount = frameCount;
+      _lastFpsSampleAt = now;
+    } catch (e) {
+      debugPrint('Failed to sample local UVC FPS: $e');
+    } finally {
+      _samplingFps = false;
+    }
+  }
+
+  Future<void> _stopCapture({required bool exitUvcMode}) async {
     if (_textureKey < 0) return;
+
+    _fpsTimer?.cancel();
+    _fpsTimer = null;
+    _lastFpsSampleAt = null;
+    onFpsChanged?.call(null);
 
     final key = _textureKey;
     isActive = false;
@@ -100,12 +168,22 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     try {
       await bind.localUvcStop();
     } finally {
-      // Let Flutter detach the Texture widget before unregistering its native
-      // texture, matching the lifetime guard used by RustDesk's own renderer.
-      await Future.delayed(const Duration(milliseconds: 100));
-      await _renderer.closeTexture(key);
-      _textureKey = -1;
+      try {
+        // Let Flutter detach the Texture widget before unregistering its native
+        // texture, matching the lifetime guard used by RustDesk's own renderer.
+        await Future.delayed(const Duration(milliseconds: 100));
+        await _renderer.closeTexture(key);
+      } finally {
+        _textureKey = -1;
+        if (exitUvcMode) {
+          await onExitUvcMode?.call();
+        }
+      }
     }
+  }
+
+  Future<void> stop() async {
+    await _stopCapture(exitUvcMode: true);
   }
 
   Future<void> disposePreview() async {
