@@ -1,7 +1,14 @@
 name: Windows x64 Portable Build
 
 on:
+  # Manual dispatch is retained for API/CLI use. The workflow itself is only
+  # auto-run when the dedicated trigger file changes on the development branch.
   workflow_dispatch:
+  push:
+    branches:
+      - ci/windows-x64-portable
+    paths:
+      - .github/portable-build.trigger
 
 permissions:
   contents: read
