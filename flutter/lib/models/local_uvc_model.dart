@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_hbb/common.dart';
 import 'platform_model.dart';
 import 'package:texture_rgba_renderer/texture_rgba_renderer.dart'
@@ -113,90 +113,5 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     await stop();
     _disposed = true;
     super.dispose();
-  }
-}
-
-class LocalUvcPreviewButton extends StatelessWidget {
-  const LocalUvcPreviewButton({
-    super.key,
-    required this.model,
-    this.enabled = true,
-  });
-
-  final LocalUvcPreviewModel model;
-  final bool enabled;
-
-  Future<void> _start(BuildContext context, LocalUvcDevice device) async {
-    try {
-      await model.start(device);
-    } catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to start UVC preview: $e')),
-      );
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: model,
-      builder: (context, _) {
-        final selected = model.selectedDevice;
-        return PopupMenuButton<int>(
-          enabled: enabled,
-          tooltip: enabled
-              ? (selected == null
-                  ? 'Local UVC preview'
-                  : 'UVC: ${selected.name}')
-              : 'Select a single remote display before using UVC preview',
-          icon: Icon(model.isActive ? Icons.videocam : Icons.videocam_outlined),
-          itemBuilder: (context) {
-            final items = <PopupMenuEntry<int>>[];
-            if (model.isActive) {
-              items.add(const PopupMenuItem<int>(
-                value: -1,
-                child: Text('Stop UVC preview'),
-              ));
-            }
-            items.add(const PopupMenuItem<int>(
-              value: -2,
-              child: Text('Refresh video devices'),
-            ));
-            if (model.devices.isEmpty) {
-              items.add(const PopupMenuItem<int>(
-                value: -3,
-                enabled: false,
-                child: Text('No video input devices found'),
-              ));
-            } else {
-              for (final device in model.devices) {
-                items.add(PopupMenuItem<int>(
-                  value: device.index,
-                  child: Text(device.toString()),
-                ));
-              }
-            }
-            return items;
-          },
-          onSelected: (value) {
-            if (value == -1) {
-              unawaited(model.stop());
-            } else if (value == -2) {
-              unawaited(model.refresh());
-            } else if (value >= 0) {
-              LocalUvcDevice? device;
-              for (final item in model.devices) {
-                if (item.index == value) {
-                  device = item;
-                  break;
-                }
-              }
-              if (device != null) unawaited(_start(context, device));
-            }
-          },
-        );
-      },
-    );
   }
 }
