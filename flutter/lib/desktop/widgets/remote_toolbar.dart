@@ -3044,7 +3044,7 @@ class _LocalUvcMenu extends StatelessWidget {
           hoverColor: model.isActive
               ? _ToolbarTheme.hoverRedColor
               : _ToolbarTheme.hoverBlueColor,
-          menuChildrenGetter: (state) {
+          menuChildrenGetter: (_) {
             final items = <Widget>[];
             if (model.isActive) {
               items.add(MenuButton(
