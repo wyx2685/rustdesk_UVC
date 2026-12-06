@@ -33,7 +33,22 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - name: Restore generated Bridge files
+        id: cache-bridge
+        if: ${{ inputs.use-cache }}
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3
+        with:
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
+          key: bridge-v2-${{ matrix.job.flutter-version }}-rust-${{ env.RUST_VERSION }}-frb-${{ env.FLUTTER_RUST_BRIDGE_VERSION }}-${{ hashFiles('src/**/*.rs', 'libs/**/*.rs', 'Cargo.toml', 'Cargo.lock', 'flutter/pubspec.yaml', 'flutter/pubspec.lock', '.github/patches/**', '.github/workflows/bridge.yml') }}
+
       - name: Install prerequisites
+        if: ${{ steps.cache-bridge.outputs.cache-hit != 'true' }}
         run: |
           sudo apt-get install ca-certificates -y
           sudo apt-get update -y
@@ -53,6 +68,7 @@ jobs:
             wget
 
       - name: Install Rust toolchain
+        if: ${{ steps.cache-bridge.outputs.cache-hit != 'true' }}
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -60,21 +76,15 @@ jobs:
           components: "rustfmt"
 
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        if: ${{ inputs.use-cache }}
+        if: ${{ inputs.use-cache && steps.cache-bridge.outputs.cache-hit != 'true' }}
         with:
           prefix-key: bridge-${{ matrix.job.os }}
           # As in ci.yml: PRs restore master's entry instead of each saving its own.
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - name: Cache Bridge
-        id: cache-bridge
-        if: ${{ inputs.use-cache }}
-        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3
-        with:
-          path: /tmp/flutter_rust_bridge
-          key: bridge-${{ matrix.job.flutter-version }}
 
       - name: Install flutter
+        if: ${{ steps.cache-bridge.outputs.cache-hit != 'true' }}
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
@@ -82,6 +92,7 @@ jobs:
           cache: ${{ inputs.use-cache }}
 
       - name: Install flutter rust bridge deps
+        if: ${{ steps.cache-bridge.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
@@ -102,10 +113,24 @@ jobs:
           pushd flutter && flutter pub get --enforce-lockfile && popd
 
       - name: Run flutter rust bridge
+        if: ${{ steps.cache-bridge.outputs.cache-hit != 'true' }}
         run: |
           ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
           cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
 
+      - name: Verify Bridge outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in \
+            ./src/bridge_generated.rs \
+            ./src/bridge_generated.io.rs \
+            ./flutter/lib/generated_bridge.dart \
+            ./flutter/lib/generated_bridge.freezed.dart \
+            ./flutter/macos/Runner/bridge_generated.h \
+            ./flutter/ios/Runner/bridge_generated.h; do
+            test -s "$file" || { echo "Missing or empty Bridge output: $file"; exit 1; }
+          done
       - name: Upload Artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
