@@ -66,18 +66,16 @@ fn ensure_macos_camera_permission() -> ResultType<()> {
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl Cameras {
-    /// Return the backend's stable device index (Media Foundation symbolic link
-    /// on Windows) for the current enumeration position.
-    pub fn get_camera_id(index: usize) -> ResultType<String> {
+    /// Return stable backend device indices (Media Foundation symbolic links
+    /// on Windows) in the same order as the current device enumeration.
+    pub fn get_camera_ids() -> ResultType<Vec<String>> {
         #[cfg(target_os = "macos")]
         ensure_macos_camera_permission()?;
         match query(ApiBackend::Auto) {
-            Ok(cameras) => {
-                let Some(camera) = cameras.get(index) else {
-                    bail!("Camera index {index} is no longer available");
-                };
-                Ok(format!("{:?}", camera.index()))
-            }
+            Ok(cameras) => Ok(cameras
+                .iter()
+                .map(|camera| format!("{:?}", camera.index()))
+                .collect()),
             Err(e) => bail!("Query cameras error: {}", e),
         }
     }

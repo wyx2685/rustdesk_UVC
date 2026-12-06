@@ -1798,15 +1798,16 @@ pub fn local_uvc_list() -> String {
     {
         match scrap::camera::Cameras::all_info() {
             Ok(cameras) => {
+                let camera_ids = scrap::camera::Cameras::get_camera_ids()
+                    .unwrap_or_else(|e| {
+                        log::warn!("Failed to enumerate stable UVC device IDs: {e}");
+                        Vec::new()
+                    });
                 let devices: Vec<_> = cameras
                     .into_iter()
                     .enumerate()
                     .map(|(index, camera)| {
-                        let device_id = scrap::camera::Cameras::get_camera_id(index)
-                            .unwrap_or_else(|e| {
-                                log::warn!("Failed to get stable UVC device ID: {e}");
-                                String::new()
-                            });
+                        let device_id = camera_ids.get(index).cloned().unwrap_or_default();
                         json!({
                             "index": index,
                             "id": device_id,
