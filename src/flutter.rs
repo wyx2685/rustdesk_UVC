@@ -1862,9 +1862,26 @@ fn stop_local_uvc_capture() {
     let capture = LOCAL_UVC_CAPTURE.lock().unwrap().take();
     if let Some(mut capture) = capture {
         capture.stop.store(true, Ordering::SeqCst);
+        let was_recording = capture.recording_requested.swap(false, Ordering::Relaxed);
+        *capture.recording_context.lock().unwrap() = None;
         if let Some(thread) = capture.thread.take() {
             if thread.join().is_err() {
                 log::warn!("Local UVC capture thread panicked while stopping");
+            }
+        }
+        if was_recording {
+            if let Some(id) = capture.owner.as_ref() {
+                if let Some(session) = sessions::get_session_by_session_id(id) {
+                    session.ui_handler.update_record_status(false);
+                }
+            }
+        }
+        if let Some(id) = capture.screenshot_request.lock().unwrap().take() {
+            if let Some(session) = sessions::get_session_by_session_id(&id) {
+                session.ui_handler.handle_screenshot_resp(
+                    id.to_string(),
+                    "UVC capture stopped before the screenshot was ready".to_owned(),
+                );
             }
         }
     }
@@ -1916,7 +1933,7 @@ impl LocalUvcRecorder {
     }
 
     fn write_frame(&mut self, frame: &scrap::PixelBuffer) -> ResultType<()> {
-        use scrap::codec::EncoderApi;
+        use scrap::{codec::EncoderApi, TraitPixelBuffer};
         scrap::convert_to_yuv(
             frame,
             self.encoder.yuvfmt(),
@@ -1951,7 +1968,10 @@ fn local_uvc_start_inner(
         if texture_ptr == 0 {
             bail!("Invalid local UVC texture pointer");
         }
-        if LOCAL_UVC_CAPTURE.lock().unwrap().is_some() {
+        // Hold the slot reservation through first-frame startup so concurrent
+        // windows cannot both start and overwrite the singleton capture.
+        let mut capture_slot = LOCAL_UVC_CAPTURE.lock().unwrap();
+        if capture_slot.is_some() {
             bail!("Another UVC preview is already active in this client");
         }
         LOCAL_UVC_FRAME_COUNT.store(0, Ordering::Relaxed);
@@ -2151,7 +2171,7 @@ fn local_uvc_start_inner(
 
         match ready_rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(Ok(())) => {
-                *LOCAL_UVC_CAPTURE.lock().unwrap() = Some(LocalUvcCapture {
+                *capture_slot = Some(LocalUvcCapture {
                     stop,
                     thread: Some(thread),
                     owner: None,
