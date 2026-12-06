@@ -2355,18 +2355,18 @@ pub fn session_next_rgba(session_id: SessionID, display: usize) -> SyncReturn<()
 }
 
 
-pub fn local_uvc_list() -> SyncReturn<String> {
-    SyncReturn(super::flutter::local_uvc_list())
+pub async fn local_uvc_list() -> String {
+    super::flutter::local_uvc_list()
 }
 
-pub fn local_uvc_start(index: usize, texture_ptr: usize) -> SyncReturn<String> {
+pub async fn local_uvc_start(index: usize, texture_ptr: usize) -> String {
     match super::flutter::local_uvc_start(index, texture_ptr) {
-        Ok(()) => SyncReturn(String::new()),
-        Err(e) => SyncReturn(e.to_string()),
+        Ok(()) => String::new(),
+        Err(e) => e.to_string(),
     }
 }
 
-pub fn local_uvc_stop() {
+pub async fn local_uvc_stop() {
     super::flutter::local_uvc_stop();
 }
 
