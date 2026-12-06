@@ -99,7 +99,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
           .toList(growable: false);
     } catch (e) {
       debugPrint('Failed to enumerate local UVC devices: $e');
-      devices = [];
+      if (!_disposed) notifyListeners();
+      return;
     }
     if (_disposed) return;
 
@@ -130,9 +131,21 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       );
     } catch (e) {
       debugPrint('Failed to enumerate UVC modes: $e');
+      if (!sameDevice) {
+        selectedDevice = null;
+        selectedFormat = null;
+        formats = [];
+      }
     }
-    if (!sameDevice && isActive && selectedFormat != null) {
-      await start(nextDevice, format: selectedFormat);
+    if (isActive &&
+        (selectedFormat == null ||
+            !sameDevice ||
+            selectedFormat!.key != previousFormatKey)) {
+      if (selectedFormat == null) {
+        await _stopCapture(exitUvcMode: true);
+      } else {
+        await start(nextDevice, format: selectedFormat);
+      }
     }
     if (!_disposed) notifyListeners();
   }
@@ -203,12 +216,23 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     final sameDevice = selectedDevice?.index == device.index;
     if (sameDevice && formats.isNotEmpty) return;
     final wasActive = isActive;
+    final previousDevice = selectedDevice;
+    final previousFormat = selectedFormat;
+    final previousFormats = formats;
     final previousFormatKey = sameDevice ? selectedFormat?.key : null;
     selectedDevice = device;
     selectedFormat = null;
     formats = [];
     notifyListeners();
-    await _loadFormats(device, preserveKey: previousFormatKey);
+    try {
+      await _loadFormats(device, preserveKey: previousFormatKey);
+    } catch (_) {
+      selectedDevice = previousDevice;
+      selectedFormat = previousFormat;
+      formats = previousFormats;
+      notifyListeners();
+      rethrow;
+    }
     if (wasActive && selectedFormat != null) {
       await start(device, format: selectedFormat);
     }
@@ -290,12 +314,12 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       }
       if (_textureKey == key) {
         _textureKey = -1;
-        textureId = -1;
-        selectedDevice = device;
-        selectedFormat = chosenFormat;
-        isActive = false;
-        if (!_disposed) notifyListeners();
       }
+      textureId = -1;
+      selectedDevice = device;
+      selectedFormat = chosenFormat;
+      isActive = false;
+      if (!_disposed) notifyListeners();
       if (textureCreated) {
         await Future.delayed(const Duration(milliseconds: 100));
         await _renderer.closeTexture(key);

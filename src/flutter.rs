@@ -1897,7 +1897,7 @@ fn local_uvc_start_inner(
         let thread = std::thread::Builder::new()
             .name("local-uvc-capture".to_owned())
             .spawn(move || {
-                let mut capturer = match requested_format {
+                let capturer = match requested_format {
                     Some((width, height, fps, pixel_format)) => {
                         scrap::camera::Cameras::get_capturer_with_format(
                             index,
