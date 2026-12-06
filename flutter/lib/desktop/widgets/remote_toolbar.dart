@@ -442,7 +442,7 @@ class RemoteToolbar extends StatefulWidget {
   final String id;
   final FFI ffi;
   final ToolbarState state;
-  final LocalUvcPreviewModel localUvcPreview;
+  final LocalUvcPreviewModel? localUvcPreview;
   final Function(int, Function(bool)) onEnterOrLeaveImageSetter;
   final Function(int) onEnterOrLeaveImageCleaner;
   final Function(VoidCallback) setRemoteState;
@@ -452,7 +452,7 @@ class RemoteToolbar extends StatefulWidget {
     required this.id,
     required this.ffi,
     required this.state,
-    required this.localUvcPreview,
+    this.localUvcPreview,
     required this.onEnterOrLeaveImageSetter,
     required this.onEnterOrLeaveImageCleaner,
     required this.setRemoteState,
@@ -848,14 +848,15 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         setFullscreen: _setFullscreen,
       ));
     }
-    if (isWindows) {
+    final localUvcPreview = widget.localUvcPreview;
+    if (isWindows && localUvcPreview != null) {
       final pi = widget.ffi.ffiModel.pi;
-      final canUseLocalUvc = widget.localUvcPreview.isActive ||
+      final canUseLocalUvc = localUvcPreview.isActive ||
           pi.currentDisplay != kAllDisplayValue ||
           pi.getCurDisplays().length <= 1;
       toolbarItems.add(_LocalUvcMenu(
         ffi: widget.ffi,
-        model: widget.localUvcPreview,
+        model: localUvcPreview,
         enabled: canUseLocalUvc,
       ));
     }
