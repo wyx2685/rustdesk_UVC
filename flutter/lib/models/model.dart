@@ -3938,9 +3938,12 @@ class QualityMonitorModel with ChangeNotifier {
     if (sessionId == null) return;
 
     try {
-      _savedImageQuality = await bind.sessionGetImageQuality(
-              sessionId: sessionId) ??
-          kRemoteImageQualityBalanced;
+      final currentImageQuality =
+          await bind.sessionGetImageQuality(sessionId: sessionId);
+      _savedImageQuality = currentImageQuality == null ||
+              currentImageQuality.isEmpty
+          ? kRemoteImageQualityBalanced
+          : currentImageQuality;
       final customQuality =
           await bind.sessionGetCustomImageQuality(sessionId: sessionId);
       _savedCustomQuality = customQuality != null && customQuality.isNotEmpty
