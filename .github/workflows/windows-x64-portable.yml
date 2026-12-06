@@ -7,6 +7,9 @@ on:
       - ci/windows-x64-portable
     paths:
       - build.py
+      - src/flutter_ffi.rs
+      - src/flutter.rs
+      - .github/workflows/windows-x64-portable.yml
 
 permissions:
   contents: read
@@ -75,7 +78,7 @@ jobs:
       - name: Install custom Flutter engine
         shell: pwsh
         run: |
-          flutter doctor -v
+          # Skip flutter doctor: Android tooling is irrelevant to this Windows-only job.
           flutter precache --windows
           Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
           if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
@@ -100,6 +103,12 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           targets: x86_64-pc-windows-msvc
           components: rustfmt
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: ". -> target"
+          shared-key: windows-x64-portable
 
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
@@ -136,7 +145,16 @@ jobs:
         shell: pwsh
         run: |
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
-          Move-Item ./flutter/build/windows/x64/runner/Release ./rustdesk
+          if ($LASTEXITCODE -ne 0) {
+            $buildExitCode = $LASTEXITCODE
+            throw "build.py failed with exit code $buildExitCode"
+          }
+
+          $releaseDir = ".\flutter\build\windows\x64\runner\Release"
+          if (-not (Test-Path $releaseDir -PathType Container)) {
+            throw "Flutter Windows release directory was not created: $releaseDir"
+          }
+          Move-Item $releaseDir .\rustdesk
 
       - name: Add virtual display helper
         shell: pwsh
