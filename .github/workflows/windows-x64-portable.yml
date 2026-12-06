@@ -2,6 +2,11 @@ name: Windows x64 Portable Build
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - ci/windows-x64-portable
+    paths:
+      - build.py
 
 permissions:
   contents: read
