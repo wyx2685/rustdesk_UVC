@@ -1867,7 +1867,6 @@ pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
                     }
                 };
                 let mut ready_tx = Some(ready_tx);
-                let mut bgra = Vec::<u8>::new();
 
                 while !thread_stop.load(Ordering::Relaxed) {
                     match capturer.frame(std::time::Duration::from_millis(100)) {
@@ -1894,24 +1893,14 @@ pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
                                 return;
                             }
 
-                            // Flutter's desktop pixel-buffer texture expects BGRA. nokhwa
-                            // currently supplies RGBA from CameraCapturer, so swap R/B once.
-                            bgra.resize(byte_len, 0);
-                            for (src, dst) in data[..byte_len]
-                                .chunks_exact(4)
-                                .zip(bgra.chunks_exact_mut(4))
-                            {
-                                dst[0] = src[2];
-                                dst[1] = src[1];
-                                dst[2] = src[0];
-                                dst[3] = src[3];
-                            }
-
+                            // CameraCapturer decodes frames as RGBA, and the Flutter
+                            // desktop PixelBufferTexture also consumes RGBA8888. Pass the
+                            // buffer through unchanged; swapping R/B here produces incorrect colors.
                             unsafe {
                                 on_rgba(
                                     texture_ptr as *mut c_void,
-                                    bgra.as_ptr(),
-                                    bgra.len() as c_int,
+                                    data.as_ptr(),
+                                    byte_len as c_int,
                                     width as c_int,
                                     height as c_int,
                                     4,
