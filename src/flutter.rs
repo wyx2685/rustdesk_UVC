@@ -1835,7 +1835,7 @@ fn stop_local_uvc_capture() {
 pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        use scrap::{TraitCapturer, TraitPixelBuffer};
+        use scrap::TraitPixelBuffer;
 
         if texture_ptr == 0 {
             bail!("Invalid local UVC texture pointer");
