@@ -20,6 +20,7 @@ import 'package:window_size/window_size.dart' as window_size;
 import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../../models/local_uvc_model.dart';
 import '../../common/shared_state.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
@@ -441,6 +442,7 @@ class RemoteToolbar extends StatefulWidget {
   final String id;
   final FFI ffi;
   final ToolbarState state;
+  final LocalUvcPreviewModel localUvcPreview;
   final Function(int, Function(bool)) onEnterOrLeaveImageSetter;
   final Function(int) onEnterOrLeaveImageCleaner;
   final Function(VoidCallback) setRemoteState;
@@ -450,6 +452,7 @@ class RemoteToolbar extends StatefulWidget {
     required this.id,
     required this.ffi,
     required this.state,
+    required this.localUvcPreview,
     required this.onEnterOrLeaveImageSetter,
     required this.onEnterOrLeaveImageCleaner,
     required this.setRemoteState,
@@ -843,6 +846,17 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         ffi: widget.ffi,
         state: widget.state,
         setFullscreen: _setFullscreen,
+      ));
+    }
+    if (isWindows) {
+      final pi = widget.ffi.ffiModel.pi;
+      final canUseLocalUvc = widget.localUvcPreview.isActive ||
+          pi.currentDisplay != kAllDisplayValue ||
+          pi.getCurDisplays().length <= 1;
+      toolbarItems.add(_LocalUvcMenu(
+        ffi: widget.ffi,
+        model: widget.localUvcPreview,
+        enabled: canUseLocalUvc,
       ));
     }
     // Do not show keyboard for camera connection type.
@@ -2973,6 +2987,96 @@ class _VoiceCallMenu extends StatelessWidget {
       onPressed: () => bind.sessionCloseVoiceCall(sessionId: ffi.sessionId),
       color: _ToolbarTheme.redColor,
       hoverColor: _ToolbarTheme.hoverRedColor,
+    );
+  }
+}
+
+class _LocalUvcMenu extends StatelessWidget {
+  const _LocalUvcMenu({
+    required this.ffi,
+    required this.model,
+    required this.enabled,
+  });
+
+  final FFI ffi;
+  final LocalUvcPreviewModel model;
+  final bool enabled;
+
+  Future<void> _start(BuildContext context, LocalUvcDevice device) async {
+    try {
+      await model.start(device);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to start UVC preview: $e')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: model,
+      builder: (context, _) {
+        final icon = Icon(
+          Icons.videocam_outlined,
+          color: Colors.white,
+          size: _ToolbarTheme.buttonSize,
+        );
+        if (!enabled) {
+          return _IconMenuButton(
+            icon: icon,
+            tooltip: 'Select a single remote display before using UVC preview',
+            color: _ToolbarTheme.inactiveColor,
+            hoverColor: _ToolbarTheme.hoverInactiveColor,
+            onPressed: null,
+          );
+        }
+        return _IconSubmenuButton(
+          ffi: ffi,
+          icon: icon,
+          tooltip: model.selectedDevice == null
+              ? 'Local UVC preview'
+              : 'UVC: ${model.selectedDevice!.name}',
+          color: model.isActive
+              ? _ToolbarTheme.redColor
+              : _ToolbarTheme.blueColor,
+          hoverColor: model.isActive
+              ? _ToolbarTheme.hoverRedColor
+              : _ToolbarTheme.hoverBlueColor,
+          menuChildrenGetter: (state) {
+            final items = <Widget>[];
+            if (model.isActive) {
+              items.add(MenuButton(
+                ffi: ffi,
+                onPressed: () => unawaited(model.stop()),
+                child: const Text('Stop UVC preview'),
+              ));
+            }
+            items.add(MenuButton(
+              ffi: ffi,
+              onPressed: () => unawaited(model.refresh()),
+              child: const Text('Refresh video devices'),
+            ));
+            if (model.devices.isEmpty) {
+              items.add(MenuButton(
+                ffi: ffi,
+                onPressed: null,
+                child: const Text('No video input devices found'),
+              ));
+            } else {
+              for (final device in model.devices) {
+                items.add(MenuButton(
+                  ffi: ffi,
+                  onPressed: () => _start(context, device),
+                  child: Text(device.toString()),
+                ));
+              }
+            }
+            return items;
+          },
+        );
+      },
     );
   }
 }
