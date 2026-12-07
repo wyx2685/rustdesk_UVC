@@ -2862,7 +2862,9 @@ pub mod sessions {
             let was_recording = capture.recording_requested.swap(false, Ordering::Relaxed);
             *capture.recording_context.lock().unwrap() = None;
             let pending_screenshot = capture.screenshot_request.lock().unwrap().take();
-            capture.owner = None;
+            // Keep the native capture owner until local_uvc_stop_for_session()
+            // releases the capture slot. Clearing it here would make the
+            // subsequent owner-checked stop a no-op.
             drop(handlers);
             drop(capture_guard);
             if was_recording {
