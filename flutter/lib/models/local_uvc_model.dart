@@ -64,6 +64,7 @@ class LocalUvcFormat {
 
 class LocalUvcPreviewModel extends ChangeNotifier {
   LocalUvcPreviewModel({
+    required this.sessionId,
     this.loadPreference,
     this.savePreference,
     this.onEnterUvcMode,
@@ -71,6 +72,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     this.onFpsChanged,
   });
 
+  final SessionID sessionId;
   final Future<String> Function()? loadPreference;
   final Future<void> Function(String)? savePreference;
   final Future<void> Function()? onEnterUvcMode;
@@ -421,6 +423,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
         fps: chosenFormat.fps,
         pixelFormat: chosenFormat.pixelFormat,
         texturePtr: ptr,
+        owner: sessionId,
       );
       if (error.isNotEmpty) throw StateError(error);
       nativeStarted = true;
@@ -444,7 +447,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       _fpsTimer = null;
       if (nativeStarted) {
         try {
-          await bind.localUvcStop();
+          await bind.localUvcStopForSession(id: sessionId);
         } catch (e) {
           debugPrint('Failed to stop UVC after preview startup error: $e');
         }
@@ -534,7 +537,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     if (!_disposed) notifyListeners();
 
     try {
-      await bind.localUvcStop();
+      await bind.localUvcStopForSession(id: sessionId);
     } finally {
       try {
         // Let Flutter detach the Texture widget before unregistering its native
