@@ -2395,6 +2395,7 @@ pub fn local_uvc_start_with_format(
     fps: u32,
     pixel_format: String,
     texture_ptr: usize,
+    owner: SessionID,
 ) -> String {
     match super::flutter::local_uvc_start_with_format(
         index,
@@ -2403,6 +2404,7 @@ pub fn local_uvc_start_with_format(
         fps,
         pixel_format,
         texture_ptr,
+        owner,
     ) {
         Ok(()) => String::new(),
         Err(e) => e.to_string(),
@@ -2412,6 +2414,10 @@ pub fn local_uvc_start_with_format(
 
 pub fn local_uvc_stop() {
     super::flutter::local_uvc_stop();
+}
+
+pub fn local_uvc_stop_for_session(session_id: SessionID) {
+    super::flutter::local_uvc_stop_for_session(session_id);
 }
 pub fn local_uvc_frame_count() -> usize {
     super::flutter::local_uvc_frame_count()
