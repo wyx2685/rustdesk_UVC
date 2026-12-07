@@ -154,6 +154,7 @@ class _RemotePageState extends State<RemotePage>
     super.initState();
     _ffi = FFI(widget.sessionId);
     _localUvcPreview = LocalUvcPreviewModel(
+      sessionId: sessionId,
       loadPreference: () => bind.sessionGetPeerOption(
           sessionId: sessionId, name: 'local-uvc-config'),
       savePreference: (value) => bind.sessionPeerOption(
