@@ -308,6 +308,28 @@ pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
     dst_rgba_stride: c_int,
 );
 
+// Shared low-level upload path for remote decoded frames and local UVC frames.
+// The input buffer is borrowed only for the duration of the native upload;
+// callers retain ownership and no intermediate frame copy is introduced.
+#[inline]
+unsafe fn update_rgba_texture(
+    on_rgba: &FlutterRgbaRendererPluginOnRgba,
+    texture_ptr: usize,
+    data: &[u8],
+    width: usize,
+    height: usize,
+    dst_rgba_stride: usize,
+) {
+    (*on_rgba)(
+        texture_ptr as *mut c_void,
+        data.as_ptr(),
+        data.len() as c_int,
+        width as c_int,
+        height as c_int,
+        dst_rgba_stride as c_int,
+    );
+}
+
 #[cfg(feature = "vram")]
 pub type FlutterGpuTextureRendererPluginCApiSetTexture =
     unsafe extern "C" fn(output: *mut c_void, texture: *mut c_void);
@@ -526,15 +548,15 @@ impl VideoRenderer {
         }
         if let Some(func) = &self.on_rgba_func {
             unsafe {
-                func(
-                    info.texture_rgba_ptr as _,
-                    rgba.raw.as_ptr() as _,
-                    rgba.raw.len() as _,
-                    rgba.w as _,
-                    rgba.h as _,
-                    rgba.align() as _,
-                )
-            };
+                update_rgba_texture(
+                    &**func,
+                    info.texture_rgba_ptr,
+                    &rgba.raw,
+                    rgba.w,
+                    rgba.h,
+                    rgba.align(),
+                );
+            }
         }
         if info.notify_render_type != Some(RenderType::PixelBuffer) {
             info.notify_render_type = Some(RenderType::PixelBuffer);
@@ -2087,12 +2109,12 @@ fn local_uvc_start_inner(
                             // desktop PixelBufferTexture also consumes RGBA8888. Pass the
                             // buffer through unchanged; swapping R/B here produces incorrect colors.
                             unsafe {
-                                on_rgba(
-                                    texture_ptr as *mut c_void,
-                                    data.as_ptr(),
-                                    byte_len as c_int,
-                                    width as c_int,
-                                    height as c_int,
+                                update_rgba_texture(
+                                    &on_rgba,
+                                    texture_ptr,
+                                    &data[..byte_len],
+                                    width,
+                                    height,
                                     4,
                                 );
                             }
