@@ -447,7 +447,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       _fpsTimer = null;
       if (nativeStarted) {
         try {
-          await bind.localUvcStopForSession(id: sessionId);
+          await bind.localUvcStopForSession(sessionId: sessionId);
         } catch (e) {
           debugPrint('Failed to stop UVC after preview startup error: $e');
         }
@@ -537,7 +537,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     if (!_disposed) notifyListeners();
 
     try {
-      await bind.localUvcStopForSession(id: sessionId);
+      await bind.localUvcStopForSession(sessionId: sessionId);
     } finally {
       try {
         // Let Flutter detach the Texture widget before unregistering its native
