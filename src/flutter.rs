@@ -1896,7 +1896,14 @@ fn stop_local_uvc_capture_inner(capture: Option<LocalUvcCapture>) {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn stop_local_uvc_capture() {
-    let capture = LOCAL_UVC_CAPTURE.lock().unwrap().take();
+    let capture = {
+        let mut slot = LOCAL_UVC_CAPTURE.lock().unwrap();
+        if slot.as_ref().is_some_and(|capture| capture.owner.is_none()) {
+            slot.take()
+        } else {
+            None
+        }
+    };
     stop_local_uvc_capture_inner(capture);
 }
 
