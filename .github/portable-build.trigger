@@ -1,1 +1,1 @@
-build-request: 2026-12-07-master-uvc-session-scoped-native-capture-5865d879
+build-request: 2026-12-07-fix-uvc-session-ffi-44f3ba6
