@@ -1866,8 +1866,7 @@ pub fn local_uvc_formats(index: usize) -> String {
 
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn stop_local_uvc_capture() {
-    let capture = LOCAL_UVC_CAPTURE.lock().unwrap().take();
+fn stop_local_uvc_capture_inner(capture: Option<LocalUvcCapture>) {
     if let Some(mut capture) = capture {
         capture.stop.store(true, Ordering::SeqCst);
         let was_recording = capture.recording_requested.swap(false, Ordering::Relaxed);
@@ -1893,6 +1892,25 @@ fn stop_local_uvc_capture() {
             }
         }
     }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn stop_local_uvc_capture() {
+    let capture = LOCAL_UVC_CAPTURE.lock().unwrap().take();
+    stop_local_uvc_capture_inner(capture);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn stop_local_uvc_capture_for_session(id: &SessionID) {
+    let capture = {
+        let mut slot = LOCAL_UVC_CAPTURE.lock().unwrap();
+        if slot.as_ref().is_some_and(|capture| capture.owner.as_ref() == Some(id)) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    stop_local_uvc_capture_inner(capture);
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1968,6 +1986,7 @@ fn local_uvc_start_inner(
     index: usize,
     texture_ptr: usize,
     requested_format: Option<(u32, u32, u32, String)>,
+    owner: Option<SessionID>,
 ) -> ResultType<()> {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
@@ -2185,7 +2204,7 @@ fn local_uvc_start_inner(
                 *capture_slot = Some(LocalUvcCapture {
                     stop,
                     thread: Some(thread),
-                    owner: None,
+                    owner,
                     screenshot_request,
                     recording_requested,
                     recording_context,
@@ -2206,14 +2225,14 @@ fn local_uvc_start_inner(
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
-        let _ = (index, texture_ptr, requested_format);
+        let _ = (index, texture_ptr, requested_format, owner);
         bail!("Local UVC preview is only supported on Windows, Linux and macOS");
     }
 }
 
 /// Start local UVC capture using the backend's default mode.
 pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
-    local_uvc_start_inner(index, texture_ptr, None)
+    local_uvc_start_inner(index, texture_ptr, None, None)
 }
 
 /// Start local UVC capture using an explicitly selected resolution, frame rate and pixel format.
@@ -2224,11 +2243,13 @@ pub fn local_uvc_start_with_format(
     fps: u32,
     pixel_format: String,
     texture_ptr: usize,
+    owner: SessionID,
 ) -> ResultType<()> {
     local_uvc_start_inner(
         index,
         texture_ptr,
         Some((width, height, fps, pixel_format)),
+        Some(owner),
     )
 }
 
@@ -2248,6 +2269,12 @@ pub fn local_uvc_frame_count() -> usize {
 pub fn local_uvc_stop() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     stop_local_uvc_capture();
+}
+
+/// Stop local UVC capture only when the requesting UI session owns it.
+pub fn local_uvc_stop_for_session(id: SessionID) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    stop_local_uvc_capture_for_session(&id);
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
