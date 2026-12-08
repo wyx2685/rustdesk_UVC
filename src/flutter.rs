@@ -2057,6 +2057,10 @@ fn local_uvc_start_d3d11_inner(
     if gpu_output_ptr == 0 {
         bail!("Invalid UVC GPU texture output pointer");
     }
+    log::info!(
+        "[UVC-GPU] D3D11 startup requested: device_index={}, {}x{}@{}, preferred_format={}",
+        index, width, height, fps, preferred_format
+    );
     let mut capture_slot = LOCAL_UVC_CAPTURE.lock().unwrap();
     if capture_slot.is_some() {
         bail!("Another UVC preview is already active in this client");
@@ -2080,6 +2084,10 @@ fn local_uvc_start_d3d11_inner(
         Err(e) => bail!("Failed to load Flutter GPU texture renderer plugin: {e}"),
     };
 
+    log::info!("[UVC-GPU] Flutter GPU renderer loaded; adapter_luid={adapter_luid:#x}");
+    if adapter_luid == 0 {
+        log::error!("[UVC-GPU] Flutter GPU renderer returned an invalid adapter LUID");
+    }
     let preferred_format = CString::new(preferred_format)
         .map_err(|_| anyhow!("Invalid UVC pixel format"))?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -2115,6 +2123,10 @@ fn local_uvc_start_d3d11_inner(
                 let message = unsafe { CStr::from_ptr(error.as_ptr()) }
                     .to_string_lossy()
                     .into_owned();
+                log::error!(
+                    "[UVC-GPU] Media Foundation/D3D11 initialization failed: {}",
+                    if message.is_empty() { "unknown native error" } else { &message }
+                );
                 let _ = ready_tx.send(Err(if message.is_empty() {
                     "Failed to initialize Media Foundation D3D11 capture".to_owned()
                 } else {
@@ -2122,6 +2134,7 @@ fn local_uvc_start_d3d11_inner(
                 }));
                 return;
             }
+            log::info!("[UVC-GPU] Media Foundation/D3D11 capture initialized successfully");
 
             // The native handle is created, used and destroyed on this capture
             // thread so COM apartment ownership remains consistent.
@@ -2188,10 +2201,11 @@ fn local_uvc_start_d3d11_inner(
                         _ => "D3D11_GPU",
                     };
                     log::info!(
-                        "Local UVC capture active: {mode_name}, {}x{}@{}",
+                        "[UVC-GPU] Capture mode: {mode_name}, {}x{}@{}, preferred_format={}",
                         width,
                         height,
-                        fps
+                        fps,
+                        preferred_format.to_string_lossy()
                     );
                     let _ = tx.send(Ok(()));
                 }
