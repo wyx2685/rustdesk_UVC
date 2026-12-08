@@ -375,6 +375,7 @@ extern "C" {
         error: *mut c_char,
         error_capacity: u32,
     ) -> i32;
+    fn uvc_d3d11_mark_submitted(handle: *mut c_void, texture: *mut c_void);
     fn uvc_d3d11_readback(
         handle: *mut c_void,
         destination: *mut u8,
@@ -2186,9 +2187,48 @@ fn local_uvc_start_d3d11_inner(
             // a full frame on every recorded frame (especially costly at 4K).
             let mut bgra = Vec::new();
 
+            // Separate native acquisition/polling time from Flutter submission
+            // time so later hardware logs can identify the actual bottleneck.
+            let mut stats_window_start = std::time::Instant::now();
+            let mut stats_frames = 0u64;
+            let mut stats_empty_reads = 0u64;
+            let mut stats_read_calls = 0u64;
+            let mut stats_read_total = std::time::Duration::ZERO;
+            let mut stats_read_max = std::time::Duration::ZERO;
+            let mut stats_set_calls = 0u64;
+            let mut stats_set_total = std::time::Duration::ZERO;
+            let mut stats_set_max = std::time::Duration::ZERO;
+            macro_rules! maybe_log_uvc_stats {
+                () => {{
+                    if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
+                        let elapsed = stats_window_start.elapsed().as_secs_f64().max(0.001);
+                        log::info!(
+                            "[UVC-GPU] Runtime: fps={:.1}, frames={}, empty_reads={}, read_avg_ms={:.2}, read_max_ms={:.2}, set_texture_avg_ms={:.2}, set_texture_max_ms={:.2}",
+                            stats_frames as f64 / elapsed,
+                            stats_frames,
+                            stats_empty_reads,
+                            stats_read_total.as_secs_f64() * 1000.0 / stats_read_calls.max(1) as f64,
+                            stats_read_max.as_secs_f64() * 1000.0,
+                            stats_set_total.as_secs_f64() * 1000.0 / stats_set_calls.max(1) as f64,
+                            stats_set_max.as_secs_f64() * 1000.0,
+                        );
+                        stats_window_start = std::time::Instant::now();
+                        stats_frames = 0;
+                        stats_empty_reads = 0;
+                        stats_read_calls = 0;
+                        stats_read_total = std::time::Duration::ZERO;
+                        stats_read_max = std::time::Duration::ZERO;
+                        stats_set_calls = 0;
+                        stats_set_total = std::time::Duration::ZERO;
+                        stats_set_max = std::time::Duration::ZERO;
+                    }
+                }};
+            }
+
             while !thread_stop.load(Ordering::Relaxed) {
                 let mut texture: *mut c_void = std::ptr::null_mut();
                 error.fill(0);
+                let read_started = std::time::Instant::now();
                 let read_result = unsafe {
                     uvc_d3d11_read(
                         handle as *mut c_void,
@@ -2197,7 +2237,13 @@ fn local_uvc_start_d3d11_inner(
                         error.len() as u32,
                     )
                 };
+                let read_elapsed = read_started.elapsed();
+                stats_read_calls += 1;
+                stats_read_total += read_elapsed;
+                stats_read_max = stats_read_max.max(read_elapsed);
                 if read_result == 0 {
+                    stats_empty_reads += 1;
+                    maybe_log_uvc_stats!();
                     std::thread::sleep(std::time::Duration::from_millis(1));
                     continue;
                 }
@@ -2218,9 +2264,17 @@ fn local_uvc_start_d3d11_inner(
                     break;
                 }
 
+                let set_texture_started = std::time::Instant::now();
                 unsafe {
                     set_texture(output_ptr as *mut c_void, texture);
+                    uvc_d3d11_mark_submitted(handle as *mut c_void, texture);
                 }
+                let set_texture_elapsed = set_texture_started.elapsed();
+                stats_set_calls += 1;
+                stats_set_total += set_texture_elapsed;
+                stats_set_max = stats_set_max.max(set_texture_elapsed);
+                stats_frames += 1;
+                maybe_log_uvc_stats!();
 
                 if let Some(tx) = ready_tx.take() {
                     let mode = unsafe { uvc_d3d11_get_mode(handle as *mut c_void) };
