@@ -17,3 +17,4 @@ build-request: 2026-12-08-uvc-preserve-mf-candidates-and-verify-current-type
 build-request: 2026-12-08-retain-direct-mf-samples-until-gpu-query-completes
 build-request: 2026-12-08-direct-sample-query-bounded-wait
 build-request: 2026-12-08-uvc-batch-audit-cpu-upload-validation-color-space
+build-request: 2026-12-08-uvc-audit-batch-reusable-readback-null-lock
