@@ -28,3 +28,4 @@ build-request: 2026-12-08-uvc-async-output-slot-input-view-lifetime
 build-request: 2026-12-09-uvc-native-slot-pressure-diagnostics
 build-request: 2026-12-09-uvc-seven-slot-ring
 build-request: 2026-12-09-uvc-remove-two-frame-consumer-delay
+build-request: 2026-12-09-uvc-preserve-last-output-for-readback
