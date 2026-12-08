@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_gpu_texture_renderer/flutter_gpu_texture_renderer.dart';
 import 'package:flutter_hbb/common.dart';
 import 'platform_model.dart';
 import 'package:texture_rgba_renderer/texture_rgba_renderer.dart'
@@ -80,6 +81,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   final ValueChanged<double?>? onFpsChanged;
 
   final TextureRgbaRenderer _renderer = TextureRgbaRenderer();
+  final FlutterGpuTextureRenderer _gpuRenderer = FlutterGpuTextureRenderer();
 
   List<LocalUvcDevice> devices = [];
   List<LocalUvcFormat> formats = [];
@@ -88,6 +90,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   bool isLoadingFormats = false;
   int textureId = -1;
   int _textureKey = -1;
+  int _gpuTextureId = -1;
   bool isActive = false;
   bool _disposed = false;
   bool _samplingFps = false;
@@ -416,39 +419,87 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     }
 
     // Keep the remote quality override in place when switching devices or modes.
-    final hadCapture = _textureKey >= 0;
+    final hadCapture = _textureKey >= 0 || _gpuTextureId >= 0;
     if (hadCapture) {
       await _stopCapture(exitUvcMode: true);
     }
 
-    final key = bind.getNextTextureKey();
+    var key = -1;
+    var gpuId = -1;
     var textureCreated = false;
     var nativeStarted = false;
+    var activeTextureId = -1;
     try {
-      final id = await _renderer.createTexture(key);
-      if (id < 0) {
-        throw StateError('Failed to create the UVC preview texture');
+      // Prefer the existing RustDesk D3D11 texture renderer on Windows. The
+      // native backend attempts MF DXGI surfaces first, then YUY2/NV12 GPU
+      // upload. Any startup failure falls back to the stable RGBA path below.
+      if (isWindows && bind.mainHasGpuTextureRender()) {
+        try {
+          gpuId = await _gpuRenderer.registerTexture() ?? -1;
+          if (gpuId >= 0) {
+            final output = await _gpuRenderer.output(gpuId);
+            if (output != null && output > 0) {
+              final gpuError = await bind.localUvcStartWithFormat(
+                index: device.index,
+                width: chosenFormat.width,
+                height: chosenFormat.height,
+                fps: chosenFormat.fps,
+                pixelFormat: 'gpu:\${chosenFormat.pixelFormat}',
+                texturePtr: output,
+                owner: sessionId,
+              );
+              if (gpuError.isEmpty) {
+                nativeStarted = true;
+                activeTextureId = gpuId;
+                _gpuTextureId = gpuId;
+              } else {
+                throw StateError(gpuError);
+              }
+            } else {
+              throw StateError('Failed to get the UVC D3D11 output pointer');
+            }
+          }
+        } catch (e) {
+          debugPrint('UVC D3D11 path unavailable; falling back to RGBA: $e');
+          if (gpuId >= 0) {
+            try {
+              await _gpuRenderer.unregisterTexture(gpuId);
+            } catch (cleanupError) {
+              debugPrint('Failed to release unused UVC GPU texture: $cleanupError');
+            }
+            gpuId = -1;
+          }
+        }
       }
-      textureCreated = true;
 
-      final ptr = await _renderer.getTexturePtr(key);
-      if (ptr <= 0) {
-        throw StateError('Failed to get the UVC preview texture pointer');
+      if (!nativeStarted) {
+        key = bind.getNextTextureKey();
+        final id = await _renderer.createTexture(key);
+        if (id < 0) {
+          throw StateError('Failed to create the UVC preview texture');
+        }
+        textureCreated = true;
+
+        final ptr = await _renderer.getTexturePtr(key);
+        if (ptr <= 0) {
+          throw StateError('Failed to get the UVC preview texture pointer');
+        }
+        final error = await bind.localUvcStartWithFormat(
+          index: device.index,
+          width: chosenFormat.width,
+          height: chosenFormat.height,
+          fps: chosenFormat.fps,
+          pixelFormat: chosenFormat.pixelFormat,
+          texturePtr: ptr,
+          owner: sessionId,
+        );
+        if (error.isNotEmpty) throw StateError(error);
+        nativeStarted = true;
+        activeTextureId = id;
+        _textureKey = key;
       }
-      final error = await bind.localUvcStartWithFormat(
-        index: device.index,
-        width: chosenFormat.width,
-        height: chosenFormat.height,
-        fps: chosenFormat.fps,
-        pixelFormat: chosenFormat.pixelFormat,
-        texturePtr: ptr,
-        owner: sessionId,
-      );
-      if (error.isNotEmpty) throw StateError(error);
-      nativeStarted = true;
 
-      _textureKey = key;
-      textureId = id;
+      textureId = activeTextureId;
       selectedDevice = device;
       selectedFormat = chosenFormat;
       _preferredDeviceId = device.id;
@@ -474,14 +525,21 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       if (_textureKey == key) {
         _textureKey = -1;
       }
+      if (_gpuTextureId == gpuId) {
+        _gpuTextureId = -1;
+      }
       textureId = -1;
       selectedDevice = device;
       selectedFormat = chosenFormat;
       isActive = false;
       if (!_disposed) notifyListeners();
-      if (textureCreated) {
+      if (textureCreated && key >= 0) {
         await Future.delayed(const Duration(milliseconds: 100));
         await _renderer.closeTexture(key);
+      }
+      if (gpuId >= 0) {
+        await Future.delayed(const Duration(milliseconds: 100));
+        await _gpuRenderer.unregisterTexture(gpuId);
       }
       onFpsChanged?.call(null);
       await onExitUvcMode?.call();
@@ -538,7 +596,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     required bool exitUvcMode,
     bool keepDeviceMonitor = false,
   }) async {
-    if (_textureKey < 0) return;
+    if (_textureKey < 0 && _gpuTextureId < 0) return;
 
     if (!keepDeviceMonitor) {
       _deviceMonitorTimer?.cancel();
@@ -551,6 +609,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
 
     if (exitUvcMode) await onExitUvcMode?.call();
     final key = _textureKey;
+    final gpuId = _gpuTextureId;
     isActive = false;
     textureId = -1;
     if (!_disposed) notifyListeners();
@@ -562,10 +621,15 @@ class LocalUvcPreviewModel extends ChangeNotifier {
         // Let Flutter detach the Texture widget before unregistering its native
         // texture, matching the lifetime guard used by RustDesk's own renderer.
         await Future.delayed(const Duration(milliseconds: 100));
-        await _renderer.closeTexture(key);
+        if (key >= 0) {
+          await _renderer.closeTexture(key);
+        }
+        if (gpuId >= 0) {
+          await _gpuRenderer.unregisterTexture(gpuId);
+        }
       } finally {
         _textureKey = -1;
-
+        _gpuTextureId = -1;
       }
     }
   }
