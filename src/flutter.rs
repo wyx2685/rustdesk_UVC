@@ -1899,10 +1899,10 @@ pub fn local_uvc_list() -> String {
 }
 
 /// Enumerate supported UVC capture modes for a selected local device.
-pub fn local_uvc_formats(index: usize) -> String {
+pub fn local_uvc_formats(index: usize, stable_id: String) -> String {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
-        match scrap::camera::Cameras::get_camera_formats(index) {
+        match scrap::camera::Cameras::get_camera_formats_for_device(index, &stable_id) {
             Ok(formats) => {
                 let values: Vec<_> = formats
                     .into_iter()
@@ -1925,7 +1925,7 @@ pub fn local_uvc_formats(index: usize) -> String {
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
-        let _ = index;
+        let _ = (index, stable_id);
         "[]".to_owned()
     }
 }
@@ -2406,7 +2406,7 @@ fn local_uvc_start_inner(
         if let Some(preferred_format) = format.strip_prefix("gpu:") {
             return local_uvc_start_d3d11_inner(
                 index,
-                camera_symbolic_link.unwrap_or_default(),
+                camera_symbolic_link.clone().unwrap_or_default(),
                 texture_ptr,
                 *width,
                 *height,
@@ -2463,6 +2463,7 @@ fn local_uvc_start_inner(
                     Some((width, height, fps, pixel_format)) => {
                         scrap::camera::Cameras::get_capturer_with_format(
                             index,
+                            camera_symbolic_link.as_deref().unwrap_or(""),
                             width,
                             height,
                             fps,
