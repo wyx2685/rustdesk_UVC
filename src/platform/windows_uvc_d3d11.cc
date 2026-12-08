@@ -648,7 +648,9 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
                                    &rate_num, &rate_den)) ||
         actual_subtype != *candidate.subtype ||
         actual_width != width || actual_height != height ||
-        rate_den == 0 || rate_num / rate_den != fps) {
+        rate_den == 0 ||
+        static_cast<uint64_t>(rate_num) !=
+            static_cast<uint64_t>(fps) * static_cast<uint64_t>(rate_den)) {
       sprintf_s(last_error, "Media Foundation negotiated a different mode than requested (%s)", candidate.name);
       continue;
     }
