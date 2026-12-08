@@ -17,6 +17,7 @@
 #include <vector>
 #include <deque>
 #include <utility>
+#include <limits>
 #include <new>
 
 #pragma comment(lib, "mfplat.lib")
@@ -583,7 +584,7 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
       ? static_cast<UINT64>(stride) * capture->height * 3 / 2
       : static_cast<UINT64>(stride) * capture->height;
 
-  if (required > UINT_MAX) {
+  if (required > std::numeric_limits<UINT>::max()) {
     if (locked_2d) buffer_2d->Unlock2D();
     else buffer->Unlock();
     SetError(error, error_capacity,
