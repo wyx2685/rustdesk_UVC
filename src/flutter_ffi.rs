@@ -2424,6 +2424,10 @@ pub fn local_uvc_frame_count() -> usize {
     super::flutter::local_uvc_frame_count()
 }
 
+pub fn local_uvc_is_running(session_id: SessionID) -> bool {
+    super::flutter::local_uvc_is_running(&session_id)
+}
+
 pub fn session_register_pixelbuffer_texture(
     session_id: SessionID,
     display: usize,
