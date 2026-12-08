@@ -8,6 +8,7 @@ on:
     branches:
       - master
       - feature/uvc-ffmpeg-directshow
+      - feature/uvc-d3d11-capture
     paths:
       - .github/portable-build.trigger
 
