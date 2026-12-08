@@ -450,6 +450,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
             if (output != null && output > 0) {
               final gpuError = await bind.localUvcStartWithFormat(
                 index: device.index,
+                cameraSymbolicLink: device.id,
                 width: chosenFormat.width,
                 height: chosenFormat.height,
                 fps: chosenFormat.fps,
@@ -499,6 +500,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
         }
         final error = await bind.localUvcStartWithFormat(
           index: device.index,
+          cameraSymbolicLink: device.id,
           width: chosenFormat.width,
           height: chosenFormat.height,
           fps: chosenFormat.fps,
