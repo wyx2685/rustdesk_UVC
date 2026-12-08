@@ -2391,6 +2391,7 @@ pub fn local_uvc_start(index: usize, texture_ptr: usize) -> String {
 
 pub fn local_uvc_start_with_format(
     index: usize,
+    camera_symbolic_link: String,
     width: u32,
     height: u32,
     fps: u32,
@@ -2400,6 +2401,7 @@ pub fn local_uvc_start_with_format(
 ) -> String {
     match super::flutter::local_uvc_start_with_format(
         index,
+        camera_symbolic_link,
         width,
         height,
         fps,
