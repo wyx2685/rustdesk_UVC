@@ -184,8 +184,9 @@ bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
   return true;
 }
 
-void SetVideoProcessorInputColorSpace(Capture *capture,
-                                        IMFMediaType *media_type) {
+bool SetVideoProcessorInputColorSpace(Capture *capture,
+                                      IMFMediaType *media_type,
+                                      char *error, uint32_t error_capacity) {
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
   // Honor native Media Foundation metadata. Unknown matrix follows MF's
   // documented BT.709 default; unknown nominal range leaves D3D11's default.
@@ -215,8 +216,14 @@ void SetVideoProcessorInputColorSpace(Capture *capture,
     input_color_space.Nominal_Range =
         D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
   }
-  capture->video_context->VideoProcessorSetStreamColorSpace(
+  const HRESULT hr = capture->video_context->VideoProcessorSetStreamColorSpace(
       capture->processor.Get(), 0, &input_color_space);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity,
+               "VideoProcessorSetStreamColorSpace", hr);
+    return false;
+  }
+  return true;
 }
 
 bool CreateVideoProcessor(Capture *capture, char *error,
@@ -280,8 +287,13 @@ bool CreateVideoProcessor(Capture *capture, char *error,
 
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE output_color_space{};
   output_color_space.RGB_Range = 0;
-  capture->video_context->VideoProcessorSetOutputColorSpace(
+  hr = capture->video_context->VideoProcessorSetOutputColorSpace(
       capture->processor.Get(), &output_color_space);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity,
+               "VideoProcessorSetOutputColorSpace", hr);
+    return false;
+  }
 
   D3D11_TEXTURE2D_DESC output_desc{};
   output_desc.Width = capture->width;
@@ -1012,7 +1024,11 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     // Configure the processor for this candidate before converting the probe
     // sample. Otherwise the first frame can be converted using the previous
     // candidate's/default BT.601 color-space state.
-    SetVideoProcessorInputColorSpace(&c, probe.type->Get());
+    if (!SetVideoProcessorInputColorSpace(
+            &c, probe.type->Get(), error, error_capacity)) {
+      uvc_d3d11_close(handle);
+      return -1;
+    }
 
     ComPtr<IMFSample> probe_sample;
     DWORD flags = 0;
@@ -1143,7 +1159,11 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
 
   // The direct-surface probe may select a different native subtype than the
   // initial upload preference. Apply color metadata from the final subtype.
-  SetVideoProcessorInputColorSpace(&c, handle->negotiated_type.Get());
+  if (!SetVideoProcessorInputColorSpace(
+          &c, handle->negotiated_type.Get(), error, error_capacity)) {
+    uvc_d3d11_close(handle);
+    return -1;
+  }
 
   *out_handle = handle;
   return 0;
