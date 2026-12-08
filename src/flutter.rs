@@ -2181,10 +2181,10 @@ fn local_uvc_start_d3d11_inner(
                     return;
                 }
             };
-            // Reuse one staging readback buffer while screenshots/recording
-            // are requested; allocating a full frame on every recorded frame
-            // creates avoidable allocator churn, especially at 4K.
-            let mut bgra = vec![0u8; byte_len];
+            // Allocate the staging readback buffer only when screenshots or
+            // recording are first requested, then reuse it instead of allocating
+            // a full frame on every recorded frame (especially costly at 4K).
+            let mut bgra = Vec::new();
 
             while !thread_stop.load(Ordering::Relaxed) {
                 let mut texture: *mut c_void = std::ptr::null_mut();
@@ -2251,6 +2251,9 @@ fn local_uvc_start_d3d11_inner(
                 let screenshot_sid = thread_screenshot_request.lock().unwrap().take();
                 let should_record = thread_recording_requested.load(Ordering::Relaxed);
                 if screenshot_sid.is_some() || should_record {
+                    if bgra.len() != byte_len {
+                        bgra.resize(byte_len, 0);
+                    }
                     error.fill(0);
                     let readback_result = unsafe {
                         uvc_d3d11_readback(
