@@ -697,6 +697,13 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   // mode; Source Reader may reject it or insert an unexpected transform.
   const DWORD video_stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
   UINT32 native_type_count = 0;
+  UINT32 size_rate_match_count = 0;
+  UINT32 interlace_rejected_count = 0;
+  UINT32 yuy2_fourcc_count = 0;
+  UINT32 nv12_fourcc_count = 0;
+  UINT32 yuy2_guid_mismatch_count = 0;
+  UINT32 nv12_guid_mismatch_count = 0;
+  std::string first_geometry_match;
   std::string native_mode_summary;
   for (DWORD type_index = 0;; ++type_index) {
     ComPtr<IMFMediaType> native_type;
@@ -742,13 +749,12 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       native_mode_summary += mode_line;
     }
 
-    // Some UVC devices omit MF_MT_INTERLACE_MODE for progressive
-    // native modes. Treat a missing/Unknown value as unspecified, not as
-    // proof that the mode is interlaced. Reject only explicitly identified
-    // non-progressive modes.
+    // Reject only explicitly interlaced modes. Unknown/missing metadata
+    // is retained and reported because some UVC drivers omit this attribute.
     if (SUCCEEDED(interlace_hr) &&
         interlace_mode != MFVideoInterlace_Progressive &&
         interlace_mode != MFVideoInterlace_Unknown) {
+      ++interlace_rejected_count;
       continue;
     }
 
@@ -758,10 +764,27 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       continue;
     }
 
+    ++size_rate_match_count;
+    char geometry_line[256] = {};
+    _snprintf_s(geometry_line, sizeof(geometry_line), _TRUNCATE,
+                "subtype={%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                subtype.Data1, subtype.Data2, subtype.Data3,
+                subtype.Data4[0], subtype.Data4[1], subtype.Data4[2],
+                subtype.Data4[3], subtype.Data4[4], subtype.Data4[5],
+                subtype.Data4[6], subtype.Data4[7]);
+    if (first_geometry_match.empty()) first_geometry_match = geometry_line;
+
+    if (subtype.Data1 == MFVideoFormat_YUY2.Data1) ++yuy2_fourcc_count;
+    if (subtype.Data1 == MFVideoFormat_NV12.Data1) ++nv12_fourcc_count;
+
     if (subtype == MFVideoFormat_YUY2 && !handle->yuy2_type) {
       handle->yuy2_type = native_type;
     } else if (subtype == MFVideoFormat_NV12 && !handle->nv12_type) {
       handle->nv12_type = native_type;
+    } else if (subtype.Data1 == MFVideoFormat_YUY2.Data1) {
+      ++yuy2_guid_mismatch_count;
+    } else if (subtype.Data1 == MFVideoFormat_NV12.Data1) {
+      ++nv12_guid_mismatch_count;
     }
   }
 
@@ -769,8 +792,11 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   if (!handle->yuy2_type && !handle->nv12_type) {
     char message[1400] = {};
     _snprintf_s(message, sizeof(message), _TRUNCATE,
-                "No native YUY2/NV12 mode matches %ux%u@%u; enumerated %u native video types: %s",
-                width, height, fps, native_type_count,
+                "No native YUY2/NV12 mode matches %ux%u@%u; scanned=%u size_rate_matches=%u interlace_rejected=%u YUY2_FOURCC=%u NV12_FOURCC=%u YUY2_GUID_mismatch=%u NV12_GUID_mismatch=%u first_match=%s modes=%s",
+                width, height, fps, native_type_count, size_rate_match_count,
+                interlace_rejected_count, yuy2_fourcc_count, nv12_fourcc_count,
+                yuy2_guid_mismatch_count, nv12_guid_mismatch_count,
+                first_geometry_match.empty() ? "(none)" : first_geometry_match.c_str(),
                 native_mode_summary.empty() ? "(no readable video modes)" : native_mode_summary.c_str());
     SetError(error, error_capacity, message);
     uvc_d3d11_close(handle);
