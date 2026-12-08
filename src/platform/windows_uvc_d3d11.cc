@@ -868,6 +868,12 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
         static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, probe.type->Get());
     record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "after_yuy2_set_type" : "after_nv12_set_type");
     if (FAILED(hr)) continue;
+
+    // Configure the processor for this candidate before converting the probe
+    // sample. Otherwise the first frame can be converted using the previous
+    // candidate's/default BT.601 color-space state.
+    SetVideoProcessorInputColorSpace(&c, probe.type->Get());
+
     ComPtr<IMFSample> probe_sample;
     DWORD flags = 0;
     LONGLONG timestamp = 0;
