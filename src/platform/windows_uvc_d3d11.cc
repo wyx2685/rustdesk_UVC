@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <utility>
 #include <new>
 
 #pragma comment(lib, "mfplat.lib")
