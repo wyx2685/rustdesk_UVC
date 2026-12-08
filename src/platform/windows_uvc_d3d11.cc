@@ -1,0 +1,612 @@
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <wrl/client.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "ole32.lib")
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+enum CaptureMode : int32_t {
+  kModePending = 0,
+  kModeDirect = 1,
+  kModeUploadYuy2 = 2,
+  kModeUploadNv12 = 3,
+};
+
+void SetError(char *out, uint32_t capacity, const char *message) {
+  if (!out || capacity == 0) return;
+  strncpy_s(out, capacity, message ? message : "Unknown UVC D3D11 error", _TRUNCATE);
+}
+
+void SetHrError(char *out, uint32_t capacity, const char *operation, HRESULT hr) {
+  char message[512]{};
+  sprintf_s(message, "%s failed: HRESULT 0x%08X", operation, static_cast<unsigned>(hr));
+  SetError(out, capacity, message);
+}
+
+struct Capture {
+  bool com_initialized = false;
+  bool mf_started = false;
+  UINT reset_token = 0;
+  UINT width = 0;
+  UINT height = 0;
+  UINT fps = 0;
+  DXGI_FORMAT input_format = DXGI_FORMAT_UNKNOWN;
+  CaptureMode mode = kModePending;
+
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  ComPtr<IMFDXGIDeviceManager> device_manager;
+  ComPtr<IMFMediaSource> media_source;
+  ComPtr<IMFSourceReader> reader;
+
+  ComPtr<ID3D11VideoDevice> video_device;
+  ComPtr<ID3D11VideoContext> video_context;
+  ComPtr<ID3D11VideoProcessorEnumerator> processor_enum;
+  ComPtr<ID3D11VideoProcessor> processor;
+  ComPtr<ID3D11Texture2D> cpu_input_texture;
+  ComPtr<ID3D11Texture2D> output_texture;
+  ComPtr<ID3D11VideoProcessorOutputView> output_view;
+  ComPtr<ID3D11Texture2D> staging_texture;
+};
+
+bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
+                                char *error, uint32_t error_capacity) {
+  ComPtr<IDXGIFactory1> factory;
+  HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "CreateDXGIFactory1", hr);
+    return false;
+  }
+
+  ComPtr<IDXGIAdapter1> selected_adapter;
+  if (adapter_luid != 0) {
+    for (UINT i = 0;; ++i) {
+      ComPtr<IDXGIAdapter1> adapter;
+      if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+      DXGI_ADAPTER_DESC1 desc{};
+      if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+        const int64_t luid =
+            (static_cast<int64_t>(desc.AdapterLuid.HighPart) << 32) |
+            static_cast<uint32_t>(desc.AdapterLuid.LowPart);
+        if (luid == adapter_luid && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+          selected_adapter = adapter;
+          break;
+        }
+      }
+    }
+    if (!selected_adapter) {
+      SetError(error, error_capacity,
+               "Flutter GPU adapter LUID was not found in DXGI adapter list");
+      return false;
+    }
+  }
+
+  const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+                     D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+  D3D_FEATURE_LEVEL feature_level{};
+  hr = D3D11CreateDevice(
+      selected_adapter.Get(),
+      selected_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+      nullptr, flags, nullptr, 0, D3D11_SDK_VERSION,
+      &capture->device, &feature_level, &capture->context);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "D3D11CreateDevice", hr);
+    return false;
+  }
+  hr = capture->device.As(&capture->video_device);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Query ID3D11VideoDevice", hr);
+    return false;
+  }
+  hr = capture->context.As(&capture->video_context);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Query ID3D11VideoContext", hr);
+    return false;
+  }
+  return true;
+}
+
+bool CreateVideoProcessor(Capture *capture, char *error, uint32_t error_capacity) {
+  D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+  content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+  content.InputFrameRate.Numerator = capture->fps;
+  content.InputFrameRate.Denominator = 1;
+  content.OutputFrameRate.Numerator = capture->fps;
+  content.OutputFrameRate.Denominator = 1;
+  content.InputWidth = capture->width;
+  content.InputHeight = capture->height;
+  content.OutputWidth = capture->width;
+  content.OutputHeight = capture->height;
+  content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+  HRESULT hr = capture->video_device->CreateVideoProcessorEnumerator(
+      &content, &capture->processor_enum);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "CreateVideoProcessorEnumerator", hr);
+    return false;
+  }
+
+  UINT input_support = 0;
+  hr = capture->video_device->CheckVideoProcessorFormat(
+      capture->processor_enum.Get(), capture->input_format, &input_support);
+  if (FAILED(hr) || !(input_support & D3D11_VIDEO_PROCESSOR_FORMAT支持_INPUT)) {
+    // The macro below is replaced by the SDK's INPUT flag in the expression
+    // immediately following this block.
+  }
+  if (FAILED(hr) || !(input_support & D3D11_VIDEO_PROCESSOR_FORMAT支持_INPUT)) {
+    SetError(error, error_capacity, "D3D11 video processor does not support the selected input format");
+    return false;
+  }
+
+  UINT output_support = 0;
+  hr = capture->video_device->CheckVideoProcessorFormat(
+      capture->processor_enum.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, &output_support);
+  if (FAILED(hr) || !(output_support & D3D11_VIDEO_PROCESSOR_FORMAT支持_OUTPUT)) {
+    SetError(error, error_capacity, "D3D11 video processor does not support BGRA8 output");
+    return false;
+  }
+
+  hr = capture->video_device->CreateVideoProcessor(
+      capture->processor_enum.Get(), 0, &capture->processor);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "CreateVideoProcessor", hr);
+    return false;
+  }
+
+  D3D11_TEXTURE2D_DESC output_desc{};
+  output_desc.Width = capture->width;
+  output_desc.Height = capture->height;
+  output_desc.MipLevels = 1;
+  output_desc.ArraySize = 1;
+  output_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  output_desc.SampleDesc.Count = 1;
+  output_desc.Usage = D3D11_USAGE_DEFAULT;
+  output_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  // The Flutter GPU texture plugin opens this resource through a shared handle.
+  output_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+  hr = capture->device->CreateTexture2D(
+      &output_desc, nullptr, &capture->output_texture);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Create BGRA output texture", hr);
+    return false;
+  }
+
+  D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view_desc{};
+  view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+  view_desc.Texture2D.MipSlice = 0;
+  hr = capture->video_device->CreateVideoProcessorOutputView(
+      capture->output_texture.Get(), capture->processor_enum.Get(),
+      &view_desc, &capture->output_view);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "CreateVideoProcessorOutputView", hr);
+    return false;
+  }
+
+  D3D11_TEXTURE2D_DESC input_desc{};
+  input_desc.Width = capture->width;
+  input_desc.Height = capture->height;
+  input_desc.MipLevels = 1;
+  input_desc.ArraySize = 1;
+  input_desc.Format = capture->input_format;
+  input_desc.SampleDesc.Count = 1;
+  input_desc.Usage = D3D11_USAGE_DEFAULT;
+  input_desc.BindFlags = D3D11_BIND_DECODER;
+  hr = capture->device->CreateTexture2D(
+      &input_desc, nullptr, &capture->cpu_input_texture);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Create CPU-upload input texture", hr);
+    return false;
+  }
+  return true;
+}
+
+bool CreateInputView(Capture *capture, ID3D11Texture2D *texture,
+                     UINT subresource, ComPtr<ID3D11VideoProcessorInputView> *view,
+                     char *error, uint32_t error_capacity) {
+  D3D11_TEXTURE2D_DESC desc{};
+  texture->GetDesc(&desc);
+  if (desc.Format != capture->input_format) {
+    SetError(error, error_capacity, "MF DXGI sample format does not match negotiated media subtype");
+    return false;
+  }
+  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view_desc{};
+  view_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+  view_desc.FourCC = 0;
+  view_desc.Texture2D.MipSlice = subresource % (desc.MipLevels ? desc.MipLevels : 1);
+  view_desc.Texture2D.ArraySlice =
+      subresource / (desc.MipLevels ? desc.MipLevels : 1);
+  HRESULT hr = capture->video_device->CreateVideoProcessorInputView(
+      texture, capture->processor_enum.Get(), &view_desc, view->ReleaseAndGetAddressOf());
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "CreateVideoProcessorInputView", hr);
+    return false;
+  }
+  return true;
+}
+
+bool ConvertToOutput(Capture *capture,
+                     ID3D11VideoProcessorInputView *input_view,
+                     char *error, uint32_t error_capacity) {
+  D3D11_VIDEO_PROCESSOR_STREAM stream{};
+  stream.Enable = TRUE;
+  stream.OutputIndex = 0;
+  stream.InputFrameOrField = 0;
+  stream.PastFrames = 0;
+  stream.FutureFrames = 0;
+  stream.pInputSurface = input_view;
+
+  HRESULT hr = capture->video_context->VideoProcessorBlt(
+      capture->processor.Get(), capture->output_view.Get(), 0, 1, &stream);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "VideoProcessorBlt", hr);
+    return false;
+  }
+  capture->context->Flush();
+  return true;
+}
+
+bool UploadCpuSample(Capture *capture, IMFSample *sample,
+                     IMFMediaType *media_type,
+                     char *error, uint32_t error_capacity) {
+  ComPtr<IMFMediaBuffer> buffer;
+  HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "ConvertToContiguousBuffer", hr);
+    return false;
+  }
+
+  BYTE *data = nullptr;
+  DWORD max_length = 0;
+  DWORD current_length = 0;
+  hr = buffer->Lock(&data, &max_length, &current_length);
+  if (FAILED(hr) || !data) {
+    SetHrError(error, error_capacity, "IMFMediaBuffer::Lock", hr);
+    return false;
+  }
+
+  UINT32 stride_u = 0;
+  LONG stride = static_cast<LONG>(capture->width *
+      (capture->input_format == DXGI_FORMAT_YUY2 ? 2 : 1));
+  if (SUCCEEDED(media_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_u))) {
+    stride = static_cast<LONG>(stride_u);
+  }
+  if (stride < 0) stride = -stride;
+  const UINT64 required = capture->input_format == DXGI_FORMAT_NV12
+      ? static_cast<UINT64>(stride) * capture->height * 3 / 2
+      : static_cast<UINT64>(stride) * capture->height;
+
+  if (current_length < required) {
+    buffer->Unlock();
+    SetError(error, error_capacity, "MF sample is shorter than the negotiated YUY2/NV12 frame");
+    return false;
+  }
+
+  capture->context->UpdateSubresource(
+      capture->cpu_input_texture.Get(), 0, nullptr, data,
+      static_cast<UINT>(stride), static_cast<UINT>(required));
+  buffer->Unlock();
+
+  ComPtr<ID3D11VideoProcessorInputView> input_view;
+  if (!CreateInputView(capture, capture->cpu_input_texture.Get(), 0,
+                       &input_view, error, error_capacity)) {
+    return false;
+  }
+  return ConvertToOutput(capture, input_view.Get(), error, error_capacity);
+}
+}  // namespace
+
+struct UvcD3D11CaptureHandle {
+  Capture capture;
+  ComPtr<IMFMediaType> negotiated_type;
+};
+
+extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
+    uint32_t camera_index, uint32_t width, uint32_t height, uint32_t fps,
+    int64_t adapter_luid, const char *preferred_format,
+    void **out_handle, char *error, uint32_t error_capacity) {
+  if (!out_handle || width == 0 || height == 0 || fps == 0) {
+    SetError(error, error_capacity, "Invalid UVC D3D11 capture arguments");
+    return -1;
+  }
+  *out_handle = nullptr;
+  auto handle = new (std::nothrow) UvcD3D11CaptureHandle();
+  if (!handle) {
+    SetError(error, error_capacity, "Out of memory creating UVC D3D11 capture");
+    return -1;
+  }
+  Capture &c = handle->capture;
+  c.width = width;
+  c.height = height;
+  c.fps = fps;
+
+  HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  if (SUCCEEDED(hr)) c.com_initialized = true;
+  else if (hr != RPC_E_CHANGED_MODE) {
+    SetHrError(error, error_capacity, "CoInitializeEx", hr);
+    delete handle;
+    return -1;
+  }
+
+  hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "MFStartup", hr);
+    if (c.com_initialized) CoUninitialize();
+    delete handle;
+    return -1;
+  }
+  c.mf_started = true;
+
+  if (!CreateDeviceForAdapterLuid(adapter_luid, &c, error, error_capacity)) {
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  hr = MFCreateDXGIDeviceManager(&c.reset_token, &c.device_manager);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "MFCreateDXGIDeviceManager", hr);
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+  hr = c.device_manager->ResetDevice(c.device.Get(), c.reset_token);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "IMFDXGIDeviceManager::ResetDevice", hr);
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  ComPtr<IMFAttributes> enum_attributes;
+  hr = MFCreateAttributes(&enum_attributes, 1);
+  if (SUCCEEDED(hr)) {
+    hr = enum_attributes->SetGUID(
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+  }
+  IMFActivate **activates = nullptr;
+  UINT32 device_count = 0;
+  if (SUCCEEDED(hr)) {
+    hr = MFEnumDeviceSources(enum_attributes.Get(), &activates, &device_count);
+  }
+  if (FAILED(hr) || camera_index >= device_count) {
+    if (activates) CoTaskMemFree(activates);
+    SetError(error, error_capacity, "Selected UVC device index was not found by Media Foundation");
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  hr = activates[camera_index]->ActivateObject(
+      IID_PPV_ARGS(&c.media_source));
+  for (UINT32 i = 0; i < device_count; ++i) {
+    activates[i]->Release();
+  }
+  CoTaskMemFree(activates);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "IMFActivate::ActivateObject", hr);
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  ComPtr<IMFAttributes> reader_attributes;
+  hr = MFCreateAttributes(&reader_attributes, 4);
+  if (SUCCEEDED(hr)) {
+    hr = reader_attributes->SetUnknown(
+        MF_SOURCE_READER_D3D_MANAGER, c.device_manager.Get());
+  }
+  if (SUCCEEDED(hr)) {
+    hr = reader_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, TRUE);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = reader_attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = MFCreateSourceReaderFromMediaSource(
+        c.media_source.Get(), reader_attributes.Get(), &c.reader);
+  }
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Create D3D11 Media Foundation SourceReader", hr);
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  struct Candidate { const GUID *subtype; DXGI_FORMAT format; const char *name; };
+  const Candidate candidates[] = {
+      {&MFVideoFormat_YUY2, DXGI_FORMAT_YUY2, "YUY2"},
+      {&MFVideoFormat_NV12, DXGI_FORMAT_NV12, "NV12"},
+  };
+  bool selected = false;
+  char last_error[256] = "No compatible YUY2 or NV12 media type";
+  for (const auto &candidate : candidates) {
+    ComPtr<IMFMediaType> media_type;
+    hr = MFCreateMediaType(&media_type);
+    if (SUCCEEDED(hr)) hr = media_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = media_type->SetGUID(MF_MT_SUBTYPE, *candidate.subtype);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(media_type.Get(), MF_MT_FRAME_SIZE, width, height);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(media_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+    if (SUCCEEDED(hr)) hr = media_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (SUCCEEDED(hr)) {
+      hr = c.reader->SetCurrentMediaType(
+          MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, media_type.Get());
+    }
+    if (FAILED(hr)) {
+      sprintf_s(last_error, "Media Foundation rejected %s %ux%u@%u (0x%08X)",
+                candidate.name, width, height, fps, static_cast<unsigned>(hr));
+      continue;
+    }
+
+    ComPtr<IMFMediaType> actual;
+    hr = c.reader->GetCurrentMediaType(
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, &actual);
+    UINT32 actual_width = 0, actual_height = 0, rate_num = 0, rate_den = 0;
+    GUID actual_subtype{};
+    if (FAILED(hr) ||
+        FAILED(actual->GetGUID(MF_MT_SUBTYPE, &actual_subtype)) ||
+        FAILED(MFGetAttributeSize(actual.Get(), MF_MT_FRAME_SIZE,
+                                  &actual_width, &actual_height)) ||
+        FAILED(MFGetAttributeRatio(actual.Get(), MF_MT_FRAME_RATE,
+                                   &rate_num, &rate_den)) ||
+        actual_subtype != *candidate.subtype ||
+        actual_width != width || actual_height != height ||
+        rate_den == 0 || rate_num / rate_den != fps) {
+      sprintf_s(last_error, "Media Foundation negotiated a different mode than requested (%s)", candidate.name);
+      continue;
+    }
+
+    c.input_format = candidate.format;
+    handle->negotiated_type = actual;
+    selected = true;
+    break;
+  }
+
+  if (!selected) {
+    SetError(error, error_capacity, last_error);
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  if (!CreateVideoProcessor(&c, error, error_capacity)) {
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  *out_handle = handle;
+  return 0;
+}
+
+extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
+    void *opaque, void **out_texture, char *error, uint32_t error_capacity) {
+  if (!opaque || !out_texture) {
+    SetError(error, error_capacity, "Invalid UVC D3D11 read arguments");
+    return -1;
+  }
+  auto *handle = static_cast<UvcD3D11CaptureHandle *>(opaque);
+  Capture &c = handle->capture;
+  *out_texture = nullptr;
+
+  DWORD stream_flags = 0;
+  LONGLONG timestamp = 0;
+  ComPtr<IMFSample> sample;
+  HRESULT hr = c.reader->ReadSample(
+      MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
+      &stream_flags, &timestamp, &sample);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "IMFSourceReader::ReadSample", hr);
+    return -1;
+  }
+  if (!sample) return 0;
+
+  ComPtr<IMFMediaBuffer> first_buffer;
+  hr = sample->GetBufferByIndex(0, &first_buffer);
+  if (SUCCEEDED(hr)) {
+    ComPtr<IMFDXGIBuffer> dxgi_buffer;
+    if (SUCCEEDED(first_buffer.As(&dxgi_buffer))) {
+      ComPtr<ID3D11Texture2D> source_texture;
+      UINT subresource = 0;
+      hr = dxgi_buffer->GetResource(IID_PPV_ARGS(&source_texture));
+      if (SUCCEEDED(hr)) hr = dxgi_buffer->GetSubresourceIndex(&subresource);
+      if (SUCCEEDED(hr)) {
+        ComPtr<ID3D11Device> sample_device;
+        source_texture->GetDevice(&sample_device);
+        if (sample_device.Get() == c.device.Get()) {
+          ComPtr<ID3D11VideoProcessorInputView> input_view;
+          if (CreateInputView(&c, source_texture.Get(), subresource,
+                              &input_view, error, error_capacity) &&
+              ConvertToOutput(&c, input_view.Get(), error, error_capacity)) {
+            c.mode = kModeDirect;
+            *out_texture = c.output_texture.Get();
+            return 1;
+          }
+        }
+      }
+    }
+  }
+
+  if (!UploadCpuSample(&c, sample.Get(), handle->negotiated_type.Get(),
+                       error, error_capacity)) {
+    return -1;
+  }
+  c.mode = c.input_format == DXGI_FORMAT_YUY2
+      ? kModeUploadYuy2 : kModeUploadNv12;
+  *out_texture = c.output_texture.Get();
+  return 1;
+}
+
+extern "C" __declspec(dllexport) int32_t uvc_d3d11_readback(
+    void *opaque, uint8_t *destination, uint32_t destination_capacity,
+    char *error, uint32_t error_capacity) {
+  if (!opaque || !destination) {
+    SetError(error, error_capacity, "Invalid UVC D3D11 readback arguments");
+    return -1;
+  }
+  auto *handle = static_cast<UvcD3D11CaptureHandle *>(opaque);
+  Capture &c = handle->capture;
+  const uint64_t row_bytes = static_cast<uint64_t>(c.width) * 4;
+  const uint64_t required = row_bytes * c.height;
+  if (required > destination_capacity) {
+    SetError(error, error_capacity, "UVC D3D11 readback destination is too small");
+    return -1;
+  }
+
+  if (!c.staging_texture) {
+    D3D11_TEXTURE2D_DESC desc{};
+    c.output_texture->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    HRESULT hr = c.device->CreateTexture2D(
+        &desc, nullptr, &c.staging_texture);
+    if (FAILED(hr)) {
+      SetHrError(error, error_capacity, "Create readback staging texture", hr);
+      return -1;
+    }
+  }
+
+  c.context->CopyResource(c.staging_texture.Get(), c.output_texture.Get());
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  HRESULT hr = c.context->Map(
+      c.staging_texture.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Map readback staging texture", hr);
+    return -1;
+  }
+  for (UINT y = 0; y < c.height; ++y) {
+    memcpy(destination + static_cast<size_t>(y) * row_bytes,
+           static_cast<const uint8_t *>(mapped.pData) +
+               static_cast<size_t>(y) * mapped.RowPitch,
+           static_cast<size_t>(row_bytes));
+  }
+  c.context->Unmap(c.staging_texture.Get(), 0);
+  return 0;
+}
+
+extern "C" __declspec(dllexport) int32_t uvc_d3d11_get_mode(void *opaque) {
+  if (!opaque) return kModePending;
+  return static_cast<UvcD3D11CaptureHandle *>(opaque)->capture.mode;
+}
+
+extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque) {
+  if (!opaque) return;
+  auto *handle = static_cast<UvcD3D11CaptureHandle *>(opaque);
+  auto &c = handle->capture;
+  if (c.reader) c.reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+  if (c.media_source) c.media_source->Shutdown();
+  delete handle;
+  if (c.mf_started) MFShutdown();
+  if (c.com_initialized) CoUninitialize();
+}
