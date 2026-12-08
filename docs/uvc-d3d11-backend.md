@@ -53,6 +53,7 @@ A Windows-only native backend owns:
 - D3D11 direct-surface sample detection.
 - CPU sample fallback for YUY2/NV12.
 - D3D11 input textures and video-processor conversion to BGRA8.
+- A three-texture BGRA output ring. The capture thread waits for the producer-side event query before handoff, and a source texture is not reused for the next two frames. This bounds producer reuse pressure without adding CPU frame copies; it is not a substitute for a consumer-completion fence.
 - Latest-frame semantics; no unbounded frame queue.
 
 ### Flutter output
