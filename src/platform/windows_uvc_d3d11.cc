@@ -51,6 +51,8 @@ struct Capture {
   UINT height = 0;
   UINT fps = 0;
   DXGI_FORMAT input_format = DXGI_FORMAT_UNKNOWN;
+  bool supports_yuy2 = false;
+  bool supports_nv12 = false;
   CaptureMode mode = kModePending;
 
   ComPtr<ID3D11Device> device;
@@ -68,6 +70,32 @@ struct Capture {
   ComPtr<ID3D11VideoProcessorOutputView> output_view;
   ComPtr<ID3D11Texture2D> staging_texture;
 };
+
+bool EnsureCpuInputTexture(Capture *capture, char *error,
+                           uint32_t error_capacity) {
+  if (capture->cpu_input_texture) {
+    D3D11_TEXTURE2D_DESC existing{};
+    capture->cpu_input_texture->GetDesc(&existing);
+    if (existing.Format == capture->input_format) return true;
+    capture->cpu_input_texture.Reset();
+  }
+  D3D11_TEXTURE2D_DESC input_desc{};
+  input_desc.Width = capture->width;
+  input_desc.Height = capture->height;
+  input_desc.MipLevels = 1;
+  input_desc.ArraySize = 1;
+  input_desc.Format = capture->input_format;
+  input_desc.SampleDesc.Count = 1;
+  input_desc.Usage = D3D11_USAGE_DEFAULT;
+  input_desc.BindFlags = D3D11_BIND_DECODER;
+  HRESULT hr = capture->device->CreateTexture2D(
+      &input_desc, nullptr, &capture->cpu_input_texture);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Create CPU-upload input texture", hr);
+    return false;
+  }
+  return true;
+}
 
 bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
                                 char *error, uint32_t error_capacity) {
@@ -146,14 +174,27 @@ bool CreateVideoProcessor(Capture *capture, char *error, uint32_t error_capacity
     return false;
   }
 
-  UINT input_support = 0;
+  UINT yuy2_support = 0;
+  UINT nv12_support = 0;
   hr = capture->processor_enum->CheckVideoProcessorFormat(
-      capture->input_format, &input_support);
-  if (FAILED(hr) ||
-      !(input_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
+      DXGI_FORMAT_YUY2, &yuy2_support);
+  capture->supports_yuy2 =
+      SUCCEEDED(hr) &&
+      (yuy2_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT);
+  hr = capture->processor_enum->CheckVideoProcessorFormat(
+      DXGI_FORMAT_NV12, &nv12_support);
+  capture->supports_nv12 =
+      SUCCEEDED(hr) &&
+      (nv12_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT);
+  if (!capture->supports_yuy2 && !capture->supports_nv12) {
     SetError(error, error_capacity,
-             "D3D11 video processor does not support the selected input format");
+             "D3D11 video processor supports neither YUY2 nor NV12 input");
     return false;
+  }
+  if (capture->input_format == DXGI_FORMAT_YUY2 && !capture->supports_yuy2) {
+    capture->input_format = DXGI_FORMAT_NV12;
+  } else if (capture->input_format == DXGI_FORMAT_NV12 && !capture->supports_nv12) {
+    capture->input_format = DXGI_FORMAT_YUY2;
   }
 
   UINT output_support = 0;
@@ -210,22 +251,7 @@ bool CreateVideoProcessor(Capture *capture, char *error, uint32_t error_capacity
     return false;
   }
 
-  D3D11_TEXTURE2D_DESC input_desc{};
-  input_desc.Width = capture->width;
-  input_desc.Height = capture->height;
-  input_desc.MipLevels = 1;
-  input_desc.ArraySize = 1;
-  input_desc.Format = capture->input_format;
-  input_desc.SampleDesc.Count = 1;
-  input_desc.Usage = D3D11_USAGE_DEFAULT;
-  input_desc.BindFlags = D3D11_BIND_DECODER;
-  hr = capture->device->CreateTexture2D(
-      &input_desc, nullptr, &capture->cpu_input_texture);
-  if (FAILED(hr)) {
-    SetHrError(error, error_capacity, "Create CPU-upload input texture", hr);
-    return false;
-  }
-  return true;
+  return EnsureCpuInputTexture(capture, error, error_capacity);
 }
 
 bool CreateInputView(Capture *capture, ID3D11Texture2D *texture,
@@ -274,6 +300,46 @@ bool ConvertToOutput(Capture *capture,
   return true;
 }
 
+bool TryDirectSample(Capture *capture, IMFSample *sample,
+                     char *error, uint32_t error_capacity) {
+  if (!sample) return false;
+  ComPtr<IMFMediaBuffer> buffer;
+  if (FAILED(sample->GetBufferByIndex(0, &buffer))) return false;
+  ComPtr<IMFDXGIBuffer> dxgi_buffer;
+  if (FAILED(buffer.As(&dxgi_buffer))) return false;
+
+  ComPtr<ID3D11Texture2D> texture;
+  UINT subresource = 0;
+  if (FAILED(dxgi_buffer->GetResource(IID_PPV_ARGS(&texture))) ||
+      FAILED(dxgi_buffer->GetSubresourceIndex(&subresource))) {
+    return false;
+  }
+  ComPtr<ID3D11Device> sample_device;
+  texture->GetDevice(&sample_device);
+  if (sample_device.Get() != capture->device.Get()) return false;
+
+  D3D11_TEXTURE2D_DESC desc{};
+  texture->GetDesc(&desc);
+  if (desc.Format == DXGI_FORMAT_YUY2 && capture->supports_yuy2) {
+    capture->input_format = DXGI_FORMAT_YUY2;
+  } else if (desc.Format == DXGI_FORMAT_NV12 && capture->supports_nv12) {
+    capture->input_format = DXGI_FORMAT_NV12;
+  } else {
+    return false;
+  }
+
+  ComPtr<ID3D11VideoProcessorInputView> input_view;
+  if (!CreateInputView(capture, texture.Get(), subresource,
+                       &input_view, error, error_capacity)) {
+    return false;
+  }
+  if (!ConvertToOutput(capture, input_view.Get(), error, error_capacity)) {
+    return false;
+  }
+  capture->mode = kModeDirect;
+  return true;
+}
+
 bool UploadCpuSample(Capture *capture, IMFSample *sample,
                      IMFMediaType *media_type,
                      char *error, uint32_t error_capacity) {
@@ -283,6 +349,8 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
     SetHrError(error, error_capacity, "ConvertToContiguousBuffer", hr);
     return false;
   }
+
+  if (!EnsureCpuInputTexture(capture, error, error_capacity)) return false;
 
   BYTE *data = nullptr;
   DWORD max_length = 0;
@@ -327,6 +395,9 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
 struct UvcD3D11CaptureHandle {
   Capture capture;
   ComPtr<IMFMediaType> negotiated_type;
+  ComPtr<IMFMediaType> yuy2_type;
+  ComPtr<IMFMediaType> nv12_type;
+  bool first_frame_ready = false;
 };
 
 extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
@@ -445,7 +516,6 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       {&MFVideoFormat_YUY2, DXGI_FORMAT_YUY2, "YUY2"},
       {&MFVideoFormat_NV12, DXGI_FORMAT_NV12, "NV12"},
   };
-  bool selected = false;
   char last_error[256] = "No compatible YUY2 or NV12 media type";
   for (const auto &candidate : candidates) {
     ComPtr<IMFMediaType> media_type;
@@ -483,14 +553,27 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       continue;
     }
 
-    c.input_format = candidate.format;
-    handle->negotiated_type = actual;
-    selected = true;
-    break;
+    if (candidate.format == DXGI_FORMAT_YUY2) {
+      handle->yuy2_type = actual;
+    } else {
+      handle->nv12_type = actual;
+    }
   }
 
-  if (!selected) {
+  if (!handle->yuy2_type && !handle->nv12_type) {
     SetError(error, error_capacity, last_error);
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  c.input_format = handle->yuy2_type ? DXGI_FORMAT_YUY2 : DXGI_FORMAT_NV12;
+  handle->negotiated_type = handle->yuy2_type
+      ? handle->yuy2_type : handle->nv12_type;
+  hr = c.reader->SetCurrentMediaType(
+      MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+      handle->negotiated_type.Get());
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Restore preferred MF media type", hr);
     uvc_d3d11_close(handle);
     return -1;
   }
@@ -498,6 +581,69 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   if (!CreateVideoProcessor(&c, error, error_capacity)) {
     uvc_d3d11_close(handle);
     return -1;
+  }
+
+  // The video processor may support only one of the negotiated input formats.
+  if (c.input_format == DXGI_FORMAT_NV12 && handle->nv12_type) {
+    handle->negotiated_type = handle->nv12_type;
+  } else if (handle->yuy2_type) {
+    c.input_format = DXGI_FORMAT_YUY2;
+    handle->negotiated_type = handle->yuy2_type;
+  }
+  hr = c.reader->SetCurrentMediaType(
+      MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+      handle->negotiated_type.Get());
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Select GPU-compatible MF media type", hr);
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  // Probe actual DXGI-backed samples for both native formats before choosing
+  // a CPU-backed sample. This is the requested Direct > YUY2 > NV12 priority.
+  const struct Probe { ComPtr<IMFMediaType> *type; DXGI_FORMAT format; bool supported; } probes[] = {
+      {&handle->yuy2_type, DXGI_FORMAT_YUY2, c.supports_yuy2},
+      {&handle->nv12_type, DXGI_FORMAT_NV12, c.supports_nv12},
+  };
+  for (const auto &probe : probes) {
+    if (!probe.type->Get() || !probe.supported) continue;
+    hr = c.reader->SetCurrentMediaType(
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, probe.type->Get());
+    if (FAILED(hr)) continue;
+    ComPtr<IMFSample> probe_sample;
+    DWORD flags = 0;
+    LONGLONG timestamp = 0;
+    hr = c.reader->ReadSample(
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
+        &flags, &timestamp, &probe_sample);
+    if (SUCCEEDED(hr) && probe_sample &&
+        TryDirectSample(&c, probe_sample.Get(), error, error_capacity)) {
+      handle->negotiated_type = *probe.type;
+      handle->first_frame_ready = true;
+      break;
+    }
+  }
+
+  if (!handle->first_frame_ready) {
+    if (handle->yuy2_type && c.supports_yuy2) {
+      c.input_format = DXGI_FORMAT_YUY2;
+      handle->negotiated_type = handle->yuy2_type;
+    } else if (handle->nv12_type && c.supports_nv12) {
+      c.input_format = DXGI_FORMAT_NV12;
+      handle->negotiated_type = handle->nv12_type;
+    } else {
+      SetError(error, error_capacity, "No MF media type can be converted by the D3D11 video processor");
+      uvc_d3d11_close(handle);
+      return -1;
+    }
+    hr = c.reader->SetCurrentMediaType(
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+        handle->negotiated_type.Get());
+    if (FAILED(hr)) {
+      SetHrError(error, error_capacity, "Select GPU upload media type", hr);
+      uvc_d3d11_close(handle);
+      return -1;
+    }
   }
 
   *out_handle = handle;
@@ -514,6 +660,12 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   Capture &c = handle->capture;
   *out_texture = nullptr;
 
+  if (handle->first_frame_ready) {
+    handle->first_frame_ready = false;
+    *out_texture = c.output_texture.Get();
+    return 1;
+  }
+
   DWORD stream_flags = 0;
   LONGLONG timestamp = 0;
   ComPtr<IMFSample> sample;
@@ -526,30 +678,9 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   }
   if (!sample) return 0;
 
-  ComPtr<IMFMediaBuffer> first_buffer;
-  hr = sample->GetBufferByIndex(0, &first_buffer);
-  if (SUCCEEDED(hr)) {
-    ComPtr<IMFDXGIBuffer> dxgi_buffer;
-    if (SUCCEEDED(first_buffer.As(&dxgi_buffer))) {
-      ComPtr<ID3D11Texture2D> source_texture;
-      UINT subresource = 0;
-      hr = dxgi_buffer->GetResource(IID_PPV_ARGS(&source_texture));
-      if (SUCCEEDED(hr)) hr = dxgi_buffer->GetSubresourceIndex(&subresource);
-      if (SUCCEEDED(hr)) {
-        ComPtr<ID3D11Device> sample_device;
-        source_texture->GetDevice(&sample_device);
-        if (sample_device.Get() == c.device.Get()) {
-          ComPtr<ID3D11VideoProcessorInputView> input_view;
-          if (CreateInputView(&c, source_texture.Get(), subresource,
-                              &input_view, error, error_capacity) &&
-              ConvertToOutput(&c, input_view.Get(), error, error_capacity)) {
-            c.mode = kModeDirect;
-            *out_texture = c.output_texture.Get();
-            return 1;
-          }
-        }
-      }
-    }
+  if (TryDirectSample(&c, sample.Get(), error, error_capacity)) {
+    *out_texture = c.output_texture.Get();
+    return 1;
   }
 
   if (!UploadCpuSample(&c, sample.Get(), handle->negotiated_type.Get(),
