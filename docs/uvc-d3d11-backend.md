@@ -53,7 +53,7 @@ A Windows-only native backend owns:
 - D3D11 direct-surface sample detection.
 - CPU sample fallback for YUY2/NV12.
 - D3D11 input textures and video-processor conversion to BGRA8.
-- A seven-slot BGRA output ring with one producer-completion event query per slot. The capture thread polls queries without waiting per frame and hands Flutter only completed textures. The seven slots are sized for the observed 1080p60 producer-query latency (up to 63 ms), one capture-read scheduling interval, and the existing two-submission Flutter consumer-reuse safety window. A submitted source texture is not reused until two later Flutter texture submissions have occurred. This bounds producer reuse pressure without CPU frame copies; it is not a substitute for a consumer-completion fence.
+- A seven-slot BGRA output ring with one producer-completion event query per slot. The capture thread polls queries without waiting per frame and hands Flutter only completed textures. The seven slots cover the observed 1080p60 producer-query latency (up to 63 ms) plus capture-read scheduling margin. There is no extra two-submission consumer delay: after a query completes, the capture thread synchronously calls Flutter's SetTexture; the existing renderer queues CopyResource on the same D3D11 immediate context and flushes before returning. The next VideoProcessorBlt is issued after that call, so same-context command ordering protects the reused source texture.
 - CPU-backed YUY2/NV12 samples use one upload input texture per output slot, so asynchronous VideoProcessorBlt work never reads from an input texture being overwritten by the next frame.
 - Latest-frame semantics; no unbounded frame queue.
 
@@ -76,6 +76,7 @@ Normal preview must not read GPU frames back to CPU. Screenshot and recording ar
 - One D3D11 immediate context is used from that owner thread, or all access is serialized explicitly.
 - After `VideoProcessorBlt`, the capture thread ends a per-slot D3D11 event query and flushes the command stream, but does not block waiting for completion. It polls pending slots on subsequent reads and returns only a texture whose query has completed. If all slots are busy, it drops the incoming sample rather than blocking or building an unbounded queue.
 - Direct DXGI samples and their input views remain owned by the output slot until that slot's query completes. CPU-upload input textures are also slot-local and are not overwritten while their query is pending.
+- Once a completed output is handed to Flutter, the capture thread calls the GPU renderer synchronously before reading/submitting the next sample. Its `CopyResource` is queued and flushed on the same immediate context used by the Video Processor. This ordering, not a guessed number of later Flutter submissions, is the source-texture reuse guarantee. Keep these operations on the same capture thread and device context.
 - The current `SetTexture` FFI binding returns no completion token. Do not assume that its return means a separate renderer device has finished reading the shared source texture. `SetMultithreadProtected` only protects this capture device's immediate context; it is not a cross-device synchronization primitive. The consumer-read/source-reuse contract remains an explicit integration risk until it can be established without changing the independent texture plugin.
 - Recreate input/output textures when width, height, or subtype changes.
 - Handle device removal, camera unplug, failed ReadSample, and failed video-processor conversion by stopping cleanly and reporting a useful error.
@@ -104,3 +105,12 @@ At startup log:
 6. Device removal/unplug and format changes do not leak resources or leave a stale Flutter texture.
 7. Runtime diagnostics make the selected path and fallback reason unambiguous.
 8. Windows x64 portable CI build passes before hardware testing.
+
+
+### Original remote-video presentation comparison
+
+The original Windows remote H.265/VRAM decode path reaches the same GPU texture renderer: the decoder returns a D3D11 texture, `VideoRenderer::on_texture` calls `FlutterGpuTextureRendererPluginCApiSetTexture`, and the plugin calls `CopyResource` followed by `MarkTextureFrameAvailable`. The local UVC path calls the same C API directly after VideoProcessorBlt.
+
+Neither path creates a DXGI swap chain or calls `IDXGISwapChain::Present`; there is no application-owned `SyncInterval` to set in this texture path. Flutter's texture registrar/engine and the Windows compositor own final frame presentation and display-vsync scheduling. A manual `WaitForVBlank` in the UVC capture thread would not be equivalent to the original path and is not added without evidence that the update phase is the cause.
+
+The GPU texture renderer plugin exposes a release callback around its shared texture, but its current implementation only records a `rendering_` flag and logs if a new copy arrives while that flag is true; it does not block or provide a release fence to the caller. The original path shares this plugin behavior, so the fact that remote video does not visibly tear does not prove that a VSync wait is missing in UVC. Remaining differences include the decoder's source-surface lifecycle and frame cadence versus Media Foundation samples plus VideoProcessorBlt. Do not modify the third-party renderer; diagnose those differences from our own capture-side timing and hardware tests.
