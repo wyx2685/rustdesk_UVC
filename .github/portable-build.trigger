@@ -11,3 +11,4 @@ build-request: 2026-12-08-runtime-format-state-diagnostics
 build-request: 2026-12-08-uvc-com-reference-probe-trace
 build-request: 2026-12-08-uvc-full-diagnostic-buffer
 build-request: 2026-12-08-uvc-diagnostic-capacity
+build-request: 2026-12-08-uvc-full-static-review-color-state-fix
