@@ -550,7 +550,8 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
   }
 
   if (!EnsureCpuInputTexture(capture, output_index, error, error_capacity)) return false;
-  auto &cpu_input_texture = capture->output_slots[output_index].cpu_input_texture;
+  auto &slot = capture->output_slots[output_index];
+  auto &cpu_input_texture = slot.cpu_input_texture;
 
   BYTE *data = nullptr;
   DWORD max_length = 0;
@@ -651,8 +652,15 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
                        &input_view, error, error_capacity)) {
     return false;
   }
-  return ConvertToOutput(capture, output_index, input_view.Get(),
-                         error, error_capacity);
+  // Keep the input view alive until the same post-blit query that protects
+  // the output texture reports completion.
+  slot.pending_input_view = input_view;
+  if (!ConvertToOutput(capture, output_index, input_view.Get(),
+                       error, error_capacity)) {
+    slot.pending_input_view.Reset();
+    return false;
+  }
+  return true;
 }
 }  // namespace
 
