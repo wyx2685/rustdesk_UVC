@@ -532,62 +532,79 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     return -1;
   }
 
-  ComPtr<IMFAttributes> reader_attributes;
-  hr = MFCreateAttributes(&reader_attributes, 3);
-  if (SUCCEEDED(hr)) {
-    hr = reader_attributes->SetUnknown(
-        MF_SOURCE_READER_D3D_MANAGER, c.device_manager.Get());
-  }
-  if (SUCCEEDED(hr)) {
-    hr = reader_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, TRUE);
-  }
-  if (SUCCEEDED(hr)) {
-    hr = reader_attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-  }
-  if (SUCCEEDED(hr)) {
-    hr = MFCreateSourceReaderFromMediaSource(
-        c.media_source.Get(), reader_attributes.Get(), &c.reader);
-  }
+  // SourceReader creation is attempted in three progressively simpler modes.
+  // Keep the HRESULT from each individual operation: previously the combined
+  // block could mislabel an attribute failure as MFCreateSourceReader failure.
+  char reader_attempt_errors[1536] = {};
+  auto record_reader_failure = [&](const char *attempt, const char *stage, HRESULT failure) {
+    char item[512] = {};
+    _snprintf_s(item, sizeof(item), _TRUNCATE,
+                "%s: %s failed (HRESULT 0x%08X)",
+                attempt, stage, static_cast<unsigned int>(failure));
+    if (reader_attempt_errors[0] != '\0') {
+      strcat_s(reader_attempt_errors, sizeof(reader_attempt_errors), "; ");
+    }
+    strcat_s(reader_attempt_errors, sizeof(reader_attempt_errors), item);
+  };
 
-  // Some UVC camera media sources reject MF_SOURCE_READER_D3D_MANAGER
-  // with E_INVALIDARG even though the camera can still provide native
-  // YUY2/NV12 samples. Keep the D3D11 device/video-processor path alive and
-  // retry without the manager: samples are then uploaded to D3D11 textures.
-  // This preserves GPU conversion/display and avoids abandoning the whole
-  // backend for the legacy CPU RGBA pipeline.
-  if (FAILED(hr)) {
-    const HRESULT d3d_reader_error = hr;
-    SetHrError(error, error_capacity,
-               "Create D3D11 Media Foundation SourceReader (DXGI manager)", hr);
+  auto try_create_reader = [&](const char *attempt, bool use_dxgi_manager,
+                               bool disable_converters, bool bare_reader) -> bool {
     c.reader.Reset();
+    ComPtr<IMFAttributes> attributes;
+    HRESULT attempt_hr = S_OK;
+    const char *failed_stage = nullptr;
 
-    ComPtr<IMFAttributes> fallback_attributes;
-    hr = MFCreateAttributes(&fallback_attributes, 2);
-    if (SUCCEEDED(hr)) {
-      hr = fallback_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, TRUE);
+    if (!bare_reader) {
+      attempt_hr = MFCreateAttributes(&attributes, use_dxgi_manager ? 2 : 1);
+      if (FAILED(attempt_hr)) {
+        failed_stage = "MFCreateAttributes";
+      }
+      if (SUCCEEDED(attempt_hr) && use_dxgi_manager) {
+        attempt_hr = attributes->SetUnknown(
+            MF_SOURCE_READER_D3D_MANAGER, c.device_manager.Get());
+        if (FAILED(attempt_hr)) failed_stage = "SetUnknown(MF_SOURCE_READER_D3D_MANAGER)";
+      }
+      if (SUCCEEDED(attempt_hr) && disable_converters) {
+        attempt_hr = attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, TRUE);
+        if (FAILED(attempt_hr)) failed_stage = "SetUINT32(MF_READWRITE_DISABLE_CONVERTERS)";
+      }
     }
-    if (SUCCEEDED(hr)) {
-      hr = fallback_attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+
+    if (SUCCEEDED(attempt_hr)) {
+      attempt_hr = MFCreateSourceReaderFromMediaSource(
+          c.media_source.Get(), bare_reader ? nullptr : attributes.Get(), &c.reader);
+      if (FAILED(attempt_hr)) failed_stage = "MFCreateSourceReaderFromMediaSource";
     }
-    if (SUCCEEDED(hr)) {
-      hr = MFCreateSourceReaderFromMediaSource(
-          c.media_source.Get(), fallback_attributes.Get(), &c.reader);
+
+    if (FAILED(attempt_hr)) {
+      record_reader_failure(attempt, failed_stage ? failed_stage : "unknown stage", attempt_hr);
+      c.reader.Reset();
+      return false;
     }
-    if (FAILED(hr)) {
-      char fallback_error[512] = {};
-      SetHrError(fallback_error, sizeof(fallback_error),
-                 "Create Media Foundation SourceReader without DXGI manager", hr);
-      char combined[1024] = {};
-      _snprintf_s(combined, sizeof(combined), _TRUNCATE,
-                  "D3D11 SourceReader attempt failed (0x%08X); CPU-sample SourceReader retry failed: %s",
-                  static_cast<unsigned int>(d3d_reader_error), fallback_error);
-      SetError(error, error_capacity, combined);
-      uvc_d3d11_close(handle);
-      return -1;
-    }
-    // The fallback reader cannot guarantee IMFDXGIBuffer samples. The
-    // runtime still attempts direct-surface detection, then uses GPU upload
-    // for ordinary YUY2/NV12 CPU samples.
+    return true;
+  };
+
+  bool reader_created =
+      try_create_reader("D3D11 DXGI-manager reader", true, true, false);
+  if (!reader_created) {
+    // Some UVC media sources reject the DXGI manager. Retry without it while
+    // keeping converters disabled so the negotiated YUY2/NV12 samples remain
+    // suitable for explicit D3D11 upload and video-processor conversion.
+    reader_created =
+        try_create_reader("CPU-sample reader without DXGI manager", false, true, false);
+  }
+  if (!reader_created) {
+    // Last compatibility attempt: a few vendor media sources reject optional
+    // Source Reader attributes entirely. We still request YUY2/NV12 below;
+    // if the source reader cannot honor those types, the negotiated-type
+    // validation rejects it and the caller falls back to the legacy path.
+    reader_created =
+        try_create_reader("bare SourceReader", false, false, true);
+  }
+  if (!reader_created) {
+    SetError(error, error_capacity, reader_attempt_errors);
+    uvc_d3d11_close(handle);
+    return -1;
   }
 
   struct Candidate { const GUID *subtype; DXGI_FORMAT format; const char *name; };
