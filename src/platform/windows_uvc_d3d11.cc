@@ -63,7 +63,11 @@ struct UvcD3D11RuntimeStats {
 extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque);
 
 namespace {
-constexpr size_t kOutputBufferCount = 3;
+// The 1080p60 probe measured up to 63 ms from VideoProcessorBlt submission
+// until its completion query was observed. Keep enough producer slots for that
+// latency plus one capture-read scheduling interval, while reserving two slots
+// for the existing Flutter consumer-reuse safety window (7 = 4 + 1 + 2).
+constexpr size_t kOutputBufferCount = 7;
 
 enum CaptureMode : int32_t {
   kModePending = 0,
