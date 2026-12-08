@@ -448,10 +448,11 @@ struct UvcD3D11CaptureHandle {
 };
 
 extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
-    uint32_t camera_index, uint32_t width, uint32_t height, uint32_t fps,
+    const char *camera_symbolic_link, uint32_t width, uint32_t height, uint32_t fps,
     int64_t adapter_luid, const char *preferred_format,
     void **out_handle, char *error, uint32_t error_capacity) {
-  if (!out_handle || width == 0 || height == 0 || fps == 0) {
+  if (!out_handle || !camera_symbolic_link || !camera_symbolic_link[0] ||
+      width == 0 || height == 0 || fps == 0) {
     SetError(error, error_capacity, "Invalid UVC D3D11 capture arguments");
     return -1;
   }
@@ -513,19 +514,62 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   if (SUCCEEDED(hr)) {
     hr = MFEnumDeviceSources(enum_attributes.Get(), &activates, &device_count);
   }
-  if (FAILED(hr) || camera_index >= device_count) {
+  if (FAILED(hr)) {
     if (activates) CoTaskMemFree(activates);
-    SetError(error, error_capacity, "Selected UVC device index was not found by Media Foundation");
+    SetHrError(error, error_capacity, "MFEnumDeviceSources", hr);
     uvc_d3d11_close(handle);
     return -1;
   }
 
-  hr = activates[camera_index]->ActivateObject(
-      IID_PPV_ARGS(&c.media_source));
+  const int symbolic_link_length = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, camera_symbolic_link, -1, nullptr, 0);
+  if (symbolic_link_length <= 0) {
+    for (UINT32 i = 0; i < device_count; ++i) activates[i]->Release();
+    CoTaskMemFree(activates);
+    SetError(error, error_capacity, "Selected UVC symbolic link is not valid UTF-8");
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+  std::vector<wchar_t> requested_symbolic_link(
+      static_cast<size_t>(symbolic_link_length));
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, camera_symbolic_link, -1,
+                          requested_symbolic_link.data(), symbolic_link_length) == 0) {
+    for (UINT32 i = 0; i < device_count; ++i) activates[i]->Release();
+    CoTaskMemFree(activates);
+    SetError(error, error_capacity, "Failed to convert selected UVC symbolic link");
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  IMFActivate *selected_activate = nullptr;
+  for (UINT32 i = 0; i < device_count; ++i) {
+    LPWSTR current_symbolic_link = nullptr;
+    UINT32 current_length = 0;
+    const HRESULT link_hr = activates[i]->GetAllocatedString(
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+        &current_symbolic_link, &current_length);
+    if (SUCCEEDED(link_hr) && current_symbolic_link &&
+        wcscmp(current_symbolic_link, requested_symbolic_link.data()) == 0) {
+      selected_activate = activates[i];
+      selected_activate->AddRef();
+    }
+    if (current_symbolic_link) CoTaskMemFree(current_symbolic_link);
+    if (selected_activate) break;
+  }
   for (UINT32 i = 0; i < device_count; ++i) {
     activates[i]->Release();
   }
   CoTaskMemFree(activates);
+
+  if (!selected_activate) {
+    SetError(error, error_capacity,
+             "Selected UVC symbolic link was not found by Media Foundation");
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+
+  hr = selected_activate->ActivateObject(IID_PPV_ARGS(&c.media_source));
+  selected_activate->Release();
   if (FAILED(hr)) {
     SetHrError(error, error_capacity, "IMFActivate::ActivateObject", hr);
     uvc_d3d11_close(handle);
