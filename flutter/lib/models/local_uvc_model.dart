@@ -93,6 +93,12 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   int _gpuTextureId = -1;
   bool isActive = false;
   bool _disposed = false;
+
+  bool _isSameDevice(LocalUvcDevice? a, LocalUvcDevice b) {
+    if (a == null) return false;
+    if (a.id.isNotEmpty && b.id.isNotEmpty) return a.id == b.id;
+    return a.index == b.index;
+  }
   bool _samplingFps = false;
   int _lastFrameCount = 0;
   DateTime? _lastFpsSampleAt;
@@ -374,7 +380,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
 
   Future<void> selectDevice(LocalUvcDevice device) async {
     if (_disposed) return;
-    final sameDevice = selectedDevice?.index == device.index;
+    final sameDevice = _isSameDevice(selectedDevice, device);
     if (sameDevice && formats.isNotEmpty) return;
     final wasActive = isActive;
     final previousDevice = selectedDevice;
@@ -416,7 +422,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     if (_disposed) throw StateError('UVC preview has already been disposed');
 
     final chosenFormat = format ??
-        (selectedDevice?.index == device.index ? selectedFormat : null);
+        (_isSameDevice(selectedDevice, device) ? selectedFormat : null);
     if (chosenFormat == null) {
       throw StateError('Select a supported UVC resolution and frame rate first');
     }
