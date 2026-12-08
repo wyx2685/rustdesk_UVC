@@ -903,9 +903,10 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
     SetError(error, error_capacity, "Media Foundation reported end of the UVC stream");
     return -1;
   }
-  if (stream_flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+  if (stream_flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED |
+                       MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED)) {
     SetError(error, error_capacity,
-             "UVC media type changed while capture was active; restarting capture is required");
+             "UVC native/current media type changed while capture was active; restarting capture is required");
     return -1;
   }
   if (!sample) return 0;
