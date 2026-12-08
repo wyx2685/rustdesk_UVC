@@ -584,6 +584,18 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     if (_samplingFps || !isActive || _disposed) return;
     _samplingFps = true;
     try {
+      final workerRunning =
+          await bind.localUvcIsRunning(sessionId: sessionId);
+      if (!workerRunning) {
+        debugPrint('Local UVC capture worker exited; releasing its texture');
+        // Keep the device monitor active so refresh() can re-open the same
+        // preferred camera after a transient SourceReader/device failure.
+        await _stopCapture(
+          exitUvcMode: true,
+          keepDeviceMonitor: true,
+        );
+        return;
+      }
       final frameCount = await bind.localUvcFrameCount();
       final now = DateTime.now();
       final previousAt = _lastFpsSampleAt;
