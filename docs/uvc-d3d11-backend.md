@@ -53,7 +53,7 @@ A Windows-only native backend owns:
 - D3D11 direct-surface sample detection.
 - CPU sample fallback for YUY2/NV12.
 - D3D11 input textures and video-processor conversion to BGRA8.
-- A three-slot BGRA output ring with one producer-completion event query per slot. The capture thread polls queries without waiting per frame and hands Flutter only completed textures. A submitted source texture is not reused until two later Flutter texture submissions have occurred. This bounds producer reuse pressure without CPU frame copies; it is not a substitute for a consumer-completion fence.
+- A seven-slot BGRA output ring with one producer-completion event query per slot. The capture thread polls queries without waiting per frame and hands Flutter only completed textures. The seven slots are sized for the observed 1080p60 producer-query latency (up to 63 ms), one capture-read scheduling interval, and the existing two-submission Flutter consumer-reuse safety window. A submitted source texture is not reused until two later Flutter texture submissions have occurred. This bounds producer reuse pressure without CPU frame copies; it is not a substitute for a consumer-completion fence.
 - CPU-backed YUY2/NV12 samples use one upload input texture per output slot, so asynchronous VideoProcessorBlt work never reads from an input texture being overwritten by the next frame.
 - Latest-frame semantics; no unbounded frame queue.
 
