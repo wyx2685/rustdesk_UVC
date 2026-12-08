@@ -777,12 +777,12 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     if (subtype.Data1 == MFVideoFormat_YUY2.Data1) ++yuy2_fourcc_count;
     if (subtype.Data1 == MFVideoFormat_NV12.Data1) ++nv12_fourcc_count;
 
-    if (subtype == MFVideoFormat_YUY2 && !handle->yuy2_type) {
-      handle->yuy2_type = native_type;
-    } else if (subtype == MFVideoFormat_NV12 && !handle->nv12_type) {
-      handle->nv12_type = native_type;
+    if (subtype == MFVideoFormat_YUY2) {
+      if (!handle->yuy2_type) handle->yuy2_type = native_type;
     } else if (subtype.Data1 == MFVideoFormat_YUY2.Data1) {
       ++yuy2_guid_mismatch_count;
+    } else if (subtype == MFVideoFormat_NV12) {
+      if (!handle->nv12_type) handle->nv12_type = native_type;
     } else if (subtype.Data1 == MFVideoFormat_NV12.Data1) {
       ++nv12_guid_mismatch_count;
     }
