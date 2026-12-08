@@ -72,7 +72,8 @@ Normal preview must not read GPU frames back to CPU. Screenshot and recording ar
 
 - One capture thread owns the MF Source Reader and its sample lifetime.
 - One D3D11 immediate context is used from that owner thread, or all access is serialized explicitly.
-- A returned capture texture remains alive until the renderer has completed its copy. The output API currently copies synchronously on its call path; retain the source texture through the call.
+- Before returning a frame to Rust, the capture thread ends and waits for a D3D11 event query after `VideoProcessorBlt`. This guarantees that the capture device has finished writing the BGRA source texture before the handoff begins.
+- The current `SetTexture` FFI binding returns no completion token. Do not assume that its return means a separate renderer device has finished reading the shared source texture. `SetMultithreadProtected` only protects this capture device's immediate context; it is not a cross-device synchronization primitive. The consumer-read/source-reuse contract remains an explicit integration risk until it can be established without changing the independent texture plugin.
 - Recreate input/output textures when width, height, or subtype changes.
 - Handle device removal, camera unplug, failed ReadSample, and failed video-processor conversion by stopping cleanly and reporting a useful error.
 - Release MF samples, buffers, source reader, media source, video processor views, textures, context, device manager, and D3D11 device in reverse ownership order.
