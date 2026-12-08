@@ -828,6 +828,19 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
     SetHrError(error, error_capacity, "IMFSourceReader::ReadSample", hr);
     return -1;
   }
+  if (stream_flags & MF_SOURCE_READERF_ERROR) {
+    SetError(error, error_capacity, "Media Foundation reported a UVC stream error");
+    return -1;
+  }
+  if (stream_flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+    SetError(error, error_capacity, "Media Foundation reported end of the UVC stream");
+    return -1;
+  }
+  if (stream_flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+    SetError(error, error_capacity,
+             "UVC media type changed while capture was active; restarting capture is required");
+    return -1;
+  }
   if (!sample) return 0;
 
   if (TryDirectSample(&c, sample.Get(), error, error_capacity)) {
