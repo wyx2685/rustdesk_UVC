@@ -2129,7 +2129,8 @@ fn local_uvc_start_d3d11_inner(
         .name("local-uvc-d3d11-capture".to_owned())
         .spawn(move || {
             let _running_guard = LocalUvcThreadRunningGuard::new(thread_running);
-            let mut error = [0i8; 1024];
+            // Native UVC diagnostics include per-probe COM state and mode details.
+            let mut error = [0i8; 4096];
             let mut raw_handle: *mut c_void = std::ptr::null_mut();
             let open_result = unsafe {
                 uvc_d3d11_open(
