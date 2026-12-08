@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 #include <new>
@@ -549,7 +550,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
         MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
         &current_symbolic_link, &current_length);
     if (SUCCEEDED(link_hr) && current_symbolic_link &&
-        wcscmp(current_symbolic_link, requested_symbolic_link.data()) == 0) {
+        std::wcscmp(current_symbolic_link, requested_symbolic_link.data()) == 0) {
       selected_activate = activates[i];
       selected_activate->AddRef();
     }
