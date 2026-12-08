@@ -901,7 +901,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       c.input_format = DXGI_FORMAT_NV12;
       handle->negotiated_type = handle->nv12_type;
     } else {
-      char message[1800] = {};
+      char message[4096] = {};
       _snprintf_s(message, sizeof(message), _TRUNCATE,
                   "No common camera/GPU input format for %ux%u@%u: "
                   "camera_candidates_at_enum[YUY2=%u,NV12=%u] "
