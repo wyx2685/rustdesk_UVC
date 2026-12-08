@@ -652,63 +652,79 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     return -1;
   }
 
-  struct Candidate { const GUID *subtype; DXGI_FORMAT format; const char *name; };
-  // The capture policy is deliberately YUY2 first, then NV12. The preferred
-  // UI format is diagnostic only: the backend can use another native subtype
-  // at the same requested dimensions/rate if the camera exposes it.
-  (void)preferred_format;
-  const Candidate candidates[] = {
-      {&MFVideoFormat_YUY2, DXGI_FORMAT_YUY2, "YUY2"},
-      {&MFVideoFormat_NV12, DXGI_FORMAT_NV12, "NV12"},
-  };
-  char last_error[256] = "No compatible YUY2 or NV12 media type";
-  for (const auto &candidate : candidates) {
-    ComPtr<IMFMediaType> media_type;
-    hr = MFCreateMediaType(&media_type);
-    if (SUCCEEDED(hr)) hr = media_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    if (SUCCEEDED(hr)) hr = media_type->SetGUID(MF_MT_SUBTYPE, *candidate.subtype);
-    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(media_type.Get(), MF_MT_FRAME_SIZE, width, height);
-    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(media_type.Get(), MF_MT_FRAME_RATE, fps, 1);
-    if (SUCCEEDED(hr)) hr = media_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    if (SUCCEEDED(hr)) {
-      hr = c.reader->SetCurrentMediaType(
-          static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, media_type.Get());
-    }
+  // Enumerate the camera's actual native media types first. Constructing an
+  // IMFMediaType with a desired subtype does not prove the camera exposes that
+  // mode; Source Reader may reject it or insert an unexpected transform.
+  const DWORD video_stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+  UINT32 native_type_count = 0;
+  std::string native_mode_summary;
+  for (DWORD type_index = 0;; ++type_index) {
+    ComPtr<IMFMediaType> native_type;
+    hr = c.reader->GetNativeMediaType(video_stream, type_index, &native_type);
+    if (hr == MF_E_NO_MORE_TYPES) break;
     if (FAILED(hr)) {
-      sprintf_s(last_error, "Media Foundation rejected %s %ux%u@%u (0x%08X)",
-                candidate.name, width, height, fps, static_cast<unsigned>(hr));
+      SetHrError(error, error_capacity, "IMFSourceReader::GetNativeMediaType", hr);
+      uvc_d3d11_close(handle);
+      return -1;
+    }
+    ++native_type_count;
+
+    GUID major_type{};
+    GUID subtype{};
+    UINT32 native_width = 0;
+    UINT32 native_height = 0;
+    UINT32 rate_num = 0;
+    UINT32 rate_den = 0;
+    if (FAILED(native_type->GetGUID(MF_MT_MAJOR_TYPE, &major_type)) ||
+        major_type != MFMediaType_Video ||
+        FAILED(native_type->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
+        FAILED(MFGetAttributeSize(native_type.Get(), MF_MT_FRAME_SIZE,
+                                  &native_width, &native_height)) ||
+        FAILED(MFGetAttributeRatio(native_type.Get(), MF_MT_FRAME_RATE,
+                                   &rate_num, &rate_den)) ||
+        rate_den == 0) {
       continue;
     }
 
-    ComPtr<IMFMediaType> actual;
-    hr = c.reader->GetCurrentMediaType(
-        static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &actual);
-    UINT32 actual_width = 0, actual_height = 0, rate_num = 0, rate_den = 0;
-    GUID actual_subtype{};
-    if (FAILED(hr) ||
-        FAILED(actual->GetGUID(MF_MT_SUBTYPE, &actual_subtype)) ||
-        FAILED(MFGetAttributeSize(actual.Get(), MF_MT_FRAME_SIZE,
-                                  &actual_width, &actual_height)) ||
-        FAILED(MFGetAttributeRatio(actual.Get(), MF_MT_FRAME_RATE,
-                                   &rate_num, &rate_den)) ||
-        actual_subtype != *candidate.subtype ||
-        actual_width != width || actual_height != height ||
-        rate_den == 0 ||
+    char mode_line[192] = {};
+    _snprintf_s(mode_line, sizeof(mode_line), _TRUNCATE,
+                "#%u subtype=%08X %ux%u %u/%u",
+                type_index, subtype.Data1, native_width, native_height,
+                rate_num, rate_den);
+    if (native_mode_summary.size() < 1000) {
+      if (!native_mode_summary.empty()) native_mode_summary += "; ";
+      native_mode_summary += mode_line;
+    }
+
+    UINT32 interlace_mode = MFVideoInterlace_Unknown;
+    const HRESULT interlace_hr =
+        native_type->GetUINT32(MF_MT_INTERLACE_MODE, &interlace_mode);
+    if (SUCCEEDED(interlace_hr) &&
+        interlace_mode != MFVideoInterlace_Progressive) {
+      continue;
+    }
+
+    if (native_width != width || native_height != height ||
         static_cast<uint64_t>(rate_num) !=
             static_cast<uint64_t>(fps) * static_cast<uint64_t>(rate_den)) {
-      sprintf_s(last_error, "Media Foundation negotiated a different mode than requested (%s)", candidate.name);
       continue;
     }
 
-    if (candidate.format == DXGI_FORMAT_YUY2) {
-      handle->yuy2_type = actual;
-    } else {
-      handle->nv12_type = actual;
+    if (subtype == MFVideoFormat_YUY2 && !handle->yuy2_type) {
+      handle->yuy2_type = native_type;
+    } else if (subtype == MFVideoFormat_NV12 && !handle->nv12_type) {
+      handle->nv12_type = native_type;
     }
   }
 
+
   if (!handle->yuy2_type && !handle->nv12_type) {
-    SetError(error, error_capacity, last_error);
+    char message[1400] = {};
+    _snprintf_s(message, sizeof(message), _TRUNCATE,
+                "No native YUY2/NV12 mode matches %ux%u@%u; enumerated %u native video types: %s",
+                width, height, fps, native_type_count,
+                native_mode_summary.empty() ? "(no readable video modes)" : native_mode_summary.c_str());
+    SetError(error, error_capacity, message);
     uvc_d3d11_close(handle);
     return -1;
   }
