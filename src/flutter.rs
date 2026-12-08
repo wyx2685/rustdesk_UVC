@@ -383,6 +383,7 @@ extern "C" {
         error_capacity: u32,
     ) -> i32;
     fn uvc_d3d11_get_mode(handle: *mut c_void) -> i32;
+    fn uvc_d3d11_get_input_format(handle: *mut c_void) -> i32;
     fn uvc_d3d11_close(handle: *mut c_void);
 }
 
@@ -2224,8 +2225,16 @@ fn local_uvc_start_d3d11_inner(
                         3 => "GPU_UPLOAD_NV12",
                         _ => "D3D11_GPU",
                     };
+                    let input_format = unsafe {
+                        uvc_d3d11_get_input_format(handle as *mut c_void)
+                    };
+                    let input_format_name = match input_format {
+                        1 => "YUY2",
+                        2 => "NV12",
+                        _ => "UNKNOWN",
+                    };
                     log::info!(
-                        "[UVC-GPU] Capture mode: {mode_name}, {}x{}@{}, preferred_format={}",
+                        "[UVC-GPU] Capture mode: {mode_name}, input_format={input_format_name}, {}x{}@{}, preferred_format={}",
                         width,
                         height,
                         fps,
