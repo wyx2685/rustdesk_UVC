@@ -838,6 +838,22 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     uvc_d3d11_close(handle);
     return -1;
   }
+  // Keep a compact trace of the candidate COM references around each MF/D3D
+  // probe. The candidates must remain owned by this handle throughout probing.
+  char probe_state_trace[900] = {};
+  auto record_probe_state = [&](const char *stage) {
+    char item[160] = {};
+    _snprintf_s(item, sizeof(item), _TRUNCATE,
+                "%s[Y=%p,N=%p,neg=%p];",
+                stage, handle->yuy2_type.Get(), handle->nv12_type.Get(),
+                handle->negotiated_type.Get());
+    if (probe_state_trace[0] != '\\0') {
+      strcat_s(probe_state_trace, sizeof(probe_state_trace), " ");
+    }
+    strcat_s(probe_state_trace, sizeof(probe_state_trace), item);
+  };
+  record_probe_state("before_probe");
+
   // Probe actual DXGI-backed samples for both native formats before choosing
   // a CPU-backed sample. This is the requested Direct > YUY2 > NV12 priority.
   const struct Probe { ComPtr<IMFMediaType> *type; DXGI_FORMAT format; bool supported; } probes[] = {
@@ -846,9 +862,11 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   };
   for (const auto &probe : probes) {
     if (!probe.type->Get() || !probe.supported) continue;
+    record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "before_yuy2" : "before_nv12");
     c.reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
     hr = c.reader->SetCurrentMediaType(
         static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, probe.type->Get());
+    record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "after_yuy2_set_type" : "after_nv12_set_type");
     if (FAILED(hr)) continue;
     ComPtr<IMFSample> probe_sample;
     DWORD flags = 0;
@@ -859,12 +877,15 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
           &flags, &timestamp, &probe_sample);
       if (FAILED(hr)) break;
     }
+    record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "after_yuy2_read" : "after_nv12_read");
     if (SUCCEEDED(hr) && probe_sample &&
         TryDirectSample(&c, probe_sample.Get(), error, error_capacity)) {
       handle->negotiated_type = *probe.type;
       handle->first_frame_ready = true;
+      record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "yuy2_direct_ok" : "nv12_direct_ok");
       break;
     }
+    record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "after_yuy2_direct_fail" : "after_nv12_direct_fail");
   }
 
   if (!handle->first_frame_ready) {
@@ -895,6 +916,11 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
                   static_cast<unsigned>(c.input_format),
                   handle->negotiated_type.Get(),
                   native_mode_summary.empty() ? "(none)" : native_mode_summary.c_str());
+      size_t message_len = strlen(message);
+      if (message_len < sizeof(message) - 1) {
+        _snprintf_s(message + message_len, sizeof(message) - message_len,
+                    _TRUNCATE, " probe_trace=%s", probe_state_trace);
+      }
       SetError(error, error_capacity, message);
       uvc_d3d11_close(handle);
       return -1;
