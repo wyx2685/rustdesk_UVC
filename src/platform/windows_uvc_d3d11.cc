@@ -945,6 +945,14 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_get_mode(void *opaque) {
   return static_cast<UvcD3D11CaptureHandle *>(opaque)->capture.mode;
 }
 
+extern "C" __declspec(dllexport) int32_t uvc_d3d11_get_input_format(void *opaque) {
+  if (!opaque) return 0;
+  const auto *handle = static_cast<const UvcD3D11CaptureHandle *>(opaque);
+  if (handle->capture.input_format == DXGI_FORMAT_YUY2) return 1;
+  if (handle->capture.input_format == DXGI_FORMAT_NV12) return 2;
+  return 0;
+}
+
 extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque) {
   if (!opaque) return;
   auto *handle = static_cast<UvcD3D11CaptureHandle *>(opaque);
