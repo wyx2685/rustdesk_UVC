@@ -801,8 +801,6 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     uvc_d3d11_close(handle);
     return -1;
   }
-  SetVideoProcessorInputColorSpace(&c, handle->negotiated_type.Get());
-
   // Probe actual DXGI-backed samples for both native formats before choosing
   // a CPU-backed sample. This is the requested Direct > YUY2 > NV12 priority.
   const struct Probe { ComPtr<IMFMediaType> *type; DXGI_FORMAT format; bool supported; } probes[] = {
@@ -862,6 +860,10 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       return -1;
     }
   }
+
+  // The direct-surface probe may select a different native subtype than the
+  // initial upload preference. Apply color metadata from the final subtype.
+  SetVideoProcessorInputColorSpace(&c, handle->negotiated_type.Get());
 
   *out_handle = handle;
   return 0;
