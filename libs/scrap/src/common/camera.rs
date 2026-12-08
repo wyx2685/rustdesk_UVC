@@ -175,7 +175,11 @@ impl Cameras {
                     } else {
                         let mut x = 0;
                         for info in &cameras {
-                            let camera = Self::create_camera(info.index())?;
+                            #[cfg(target_os = "windows")]
+                            let camera_index = CameraIndex::String(info.misc());
+                            #[cfg(not(target_os = "windows"))]
+                            let camera_index = info.index().clone();
+                            let camera = Self::create_camera(&camera_index)?;
                             let resolution = camera.resolution();
                             let (width, height) = (resolution.width() as i32, resolution.height() as i32);
                             camera_displays.push(DisplayInfo {
