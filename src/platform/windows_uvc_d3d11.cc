@@ -379,11 +379,16 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
   LONG stride = 0;
   bool locked_2d = false;
   ComPtr<IMF2DBuffer> buffer_2d;
-  if (SUCCEEDED(buffer.As(&buffer_2d)) &&
-      SUCCEEDED(buffer_2d->Lock2D(&data, &stride)) && data) {
-    locked_2d = true;
-    buffer_2d->GetContiguousLength(&current_length);
-  } else {
+  if (SUCCEEDED(buffer.As(&buffer_2d))) {
+    hr = buffer_2d->Lock2D(&data, &stride);
+    if (SUCCEEDED(hr) && data) {
+      locked_2d = true;
+      buffer_2d->GetContiguousLength(&current_length);
+    } else if (SUCCEEDED(hr)) {
+      buffer_2d->Unlock2D();
+    }
+  }
+  if (!locked_2d) {
     hr = buffer->Lock(&data, &max_length, &current_length);
     if (FAILED(hr) || !data) {
       SetHrError(error, error_capacity, "IMFMediaBuffer::Lock/IMF2DBuffer::Lock2D", hr);
