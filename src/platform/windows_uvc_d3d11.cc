@@ -58,6 +58,7 @@ struct Capture {
 
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
+  ComPtr<ID3D11Multithread> multithread;
   ComPtr<IMFDXGIDeviceManager> device_manager;
   ComPtr<IMFMediaSource> media_source;
   ComPtr<IMFSourceReader> reader;
@@ -155,6 +156,13 @@ bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
   if (FAILED(hr)) {
     SetHrError(error, error_capacity, "Query ID3D11VideoContext", hr);
     return false;
+  }
+  hr = capture->context.As(&capture->multithread);
+  if (SUCCEEDED(hr) && capture->multithread) {
+    // Media Foundation may use the device manager from its worker threads.
+    // Protect the immediate context shared by MF, the video processor and
+    // Flutter's SetTexture callback.
+    capture->multithread->SetMultithreadProtected(TRUE);
   }
   return true;
 }
