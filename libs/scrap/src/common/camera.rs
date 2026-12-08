@@ -352,6 +352,10 @@ impl Cameras {
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 impl Cameras {
+    pub fn all_info_with_ids() -> ResultType<(Vec<DisplayInfo>, Vec<String>)> {
+        Ok((Vec::new(), Vec::new()))
+    }
+
     pub fn all_info() -> ResultType<Vec<DisplayInfo>> {
         return Ok(Vec::new());
     }
