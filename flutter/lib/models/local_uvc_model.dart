@@ -337,8 +337,27 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     if (result != 0) return result;
     result = (b.width * b.height).compareTo(a.width * a.height);
     if (result != 0) return result;
-    return (a.pixelFormat == 'MJPEG' ? 0 : 1)
-        .compareTo(b.pixelFormat == 'MJPEG' ? 0 : 1);
+    // Prefer uncompressed camera formats for the Windows GPU UVC path.
+    // CM540 exposes YUY2 at 1080p60 and NV12 at higher-bandwidth modes.
+    // Nokhwa names the UVC YUY2 subtype "YUYV".
+    int pixelFormatRank(String format) {
+      switch (format.toUpperCase()) {
+        case 'YUYV':
+        case 'YUY2':
+          return 0;
+        case 'NV12':
+          return 1;
+        case 'MJPEG':
+          return 2;
+        case 'RAWRGB':
+          return 3;
+        default:
+          return 4;
+      }
+    }
+
+    return pixelFormatRank(a.pixelFormat)
+        .compareTo(pixelFormatRank(b.pixelFormat));
   }
 
   LocalUvcFormat? _choosePreferredFormat(List<LocalUvcFormat> available) {
