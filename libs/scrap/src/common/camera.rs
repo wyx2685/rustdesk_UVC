@@ -79,8 +79,10 @@ impl Cameras {
         FORCE_NEXT_FRAME.store(true, Ordering::Release);
     }
 
-    /// Return stable backend device indices (Media Foundation symbolic links
-    /// on Windows) in the same order as the current device enumeration.
+    /// Return stable device identifiers in the same order as the current enumeration.
+    /// On Windows, CameraInfo::misc() is the Media Foundation symbolic link; the
+    /// numeric CameraIndex is only an enumeration position and changes when devices
+    /// are added, removed, or reordered.
     pub fn get_camera_ids() -> ResultType<Vec<String>> {
         #[cfg(target_os = "macos")]
         if !is_camera_supported() {
@@ -91,7 +93,16 @@ impl Cameras {
         match query(ApiBackend::Auto) {
             Ok(cameras) => Ok(cameras
                 .iter()
-                .map(|camera| format!("{:?}", camera.index()))
+                .map(|camera| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        camera.misc().to_owned()
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        format!("{:?}", camera.index())
+                    }
+                })
                 .collect()),
             Err(e) => bail!("Query cameras error: {}", e),
         }
