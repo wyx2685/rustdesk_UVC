@@ -12,6 +12,7 @@
 #include <mfobjects.h>
 #include <mferror.h>
 #include <wrl/client.h>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +36,8 @@ using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque);
 
 namespace {
+constexpr size_t kOutputBufferCount = 3;
+
 enum CaptureMode : int32_t {
   kModePending = 0,
   kModeDirect = 1,
@@ -83,8 +86,12 @@ struct Capture {
   ComPtr<ID3D11VideoProcessorEnumerator> processor_enum;
   ComPtr<ID3D11VideoProcessor> processor;
   ComPtr<ID3D11Texture2D> cpu_input_texture;
-  ComPtr<ID3D11Texture2D> output_texture;
-  ComPtr<ID3D11VideoProcessorOutputView> output_view;
+  // Rotate shared BGRA sources so a consumer copy is less likely to overlap
+  // the next producer write. The event query below fences producer completion;
+  // this ring is bounded slack, not a consumer-completion guarantee.
+  std::array<ComPtr<ID3D11Texture2D>, kOutputBufferCount> output_textures;
+  std::array<ComPtr<ID3D11VideoProcessorOutputView>, kOutputBufferCount> output_views;
+  size_t current_output_index = kOutputBufferCount - 1;
   ComPtr<ID3D11Query> output_completion_query;
   ComPtr<ID3D11Texture2D> staging_texture;
   // Direct DXGI samples must stay alive until the GPU has finished the
@@ -309,22 +316,23 @@ bool CreateVideoProcessor(Capture *capture, char *error,
   output_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
   // The Flutter GPU texture plugin opens this resource through a shared handle.
   output_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-  hr = capture->device->CreateTexture2D(
-      &output_desc, nullptr, &capture->output_texture);
-  if (FAILED(hr)) {
-    SetHrError(error, error_capacity, "Create BGRA output texture", hr);
-    return false;
-  }
-
   D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view_desc{};
   view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
   view_desc.Texture2D.MipSlice = 0;
-  hr = capture->video_device->CreateVideoProcessorOutputView(
-      capture->output_texture.Get(), capture->processor_enum.Get(),
-      &view_desc, &capture->output_view);
-  if (FAILED(hr)) {
-    SetHrError(error, error_capacity, "CreateVideoProcessorOutputView", hr);
-    return false;
+  for (size_t i = 0; i < kOutputBufferCount; ++i) {
+    hr = capture->device->CreateTexture2D(
+        &output_desc, nullptr, &capture->output_textures[i]);
+    if (FAILED(hr)) {
+      SetHrError(error, error_capacity, "Create BGRA output texture", hr);
+      return false;
+    }
+    hr = capture->video_device->CreateVideoProcessorOutputView(
+        capture->output_textures[i].Get(), capture->processor_enum.Get(),
+        &view_desc, &capture->output_views[i]);
+    if (FAILED(hr)) {
+      SetHrError(error, error_capacity, "CreateVideoProcessorOutputView", hr);
+      return false;
+    }
   }
 
   // Do not allocate the CPU-upload texture during initialization. The
@@ -369,8 +377,12 @@ bool ConvertToOutput(Capture *capture,
   stream.FutureFrames = 0;
   stream.pInputSurface = input_view;
 
+  capture->current_output_index =
+      (capture->current_output_index + 1) % kOutputBufferCount;
   HRESULT hr = capture->video_context->VideoProcessorBlt(
-      capture->processor.Get(), capture->output_view.Get(), 0, 1, &stream);
+      capture->processor.Get(),
+      capture->output_views[capture->current_output_index].Get(),
+      0, 1, &stream);
   if (FAILED(hr)) {
     SetHrError(error, error_capacity, "VideoProcessorBlt", hr);
     return false;
@@ -1207,7 +1219,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
 
   if (handle->first_frame_ready) {
     handle->first_frame_ready = false;
-    *out_texture = c.output_texture.Get();
+    *out_texture = c.output_textures[c.current_output_index].Get();
     return 1;
   }
 
@@ -1242,7 +1254,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   if (!sample) return 0;
 
   if (TryDirectSample(&c, sample.Get(), error, error_capacity)) {
-    *out_texture = c.output_texture.Get();
+    *out_texture = c.output_textures[c.current_output_index].Get();
     return 1;
   }
 
@@ -1272,9 +1284,16 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_readback(
     return -1;
   }
 
+  ID3D11Texture2D *output_texture =
+      c.output_textures[c.current_output_index].Get();
+  if (!output_texture) {
+    SetError(error, error_capacity, "UVC BGRA output texture is unavailable");
+    return -1;
+  }
+
   if (!c.staging_texture) {
     D3D11_TEXTURE2D_DESC desc{};
-    c.output_texture->GetDesc(&desc);
+    output_texture->GetDesc(&desc);
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.MiscFlags = 0;
@@ -1287,7 +1306,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_readback(
     }
   }
 
-  c.context->CopyResource(c.staging_texture.Get(), c.output_texture.Get());
+  c.context->CopyResource(c.staging_texture.Get(), output_texture);
   D3D11_MAPPED_SUBRESOURCE mapped{};
   HRESULT hr = c.context->Map(
       c.staging_texture.Get(), 0, D3D11_MAP_READ, 0, &mapped);
