@@ -1,3 +1,6 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -82,6 +85,7 @@ struct Capture {
   ComPtr<ID3D11Texture2D> cpu_input_texture;
   ComPtr<ID3D11Texture2D> output_texture;
   ComPtr<ID3D11VideoProcessorOutputView> output_view;
+  ComPtr<ID3D11Query> output_completion_query;
   ComPtr<ID3D11Texture2D> staging_texture;
   // Direct DXGI samples must stay alive until the GPU has finished the
   // VideoProcessorBlt that reads their surfaces. SourceReader may recycle a
@@ -177,16 +181,16 @@ bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
   hr = capture->context.As(&capture->multithread);
   if (SUCCEEDED(hr) && capture->multithread) {
     // Media Foundation may use the device manager from its worker threads.
-    // Protect the immediate context shared by MF, the video processor and
-    // Flutter's SetTexture callback.
+    // Protect this device's immediate context against Media Foundation
+    // worker threads and the capture thread. This does not synchronize a
+    // separate renderer device consuming the shared output texture.
     capture->multithread->SetMultithreadProtected(TRUE);
   }
   return true;
 }
 
-bool SetVideoProcessorInputColorSpace(Capture *capture,
-                                      IMFMediaType *media_type,
-                                      char *error, uint32_t error_capacity) {
+void SetVideoProcessorInputColorSpace(Capture *capture,
+                                       IMFMediaType *media_type) {
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
   // Honor native Media Foundation metadata. Unknown matrix follows MF's
   // documented BT.709 default; unknown nominal range leaves D3D11's default.
@@ -216,14 +220,8 @@ bool SetVideoProcessorInputColorSpace(Capture *capture,
     input_color_space.Nominal_Range =
         D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
   }
-  const HRESULT hr = capture->video_context->VideoProcessorSetStreamColorSpace(
+  capture->video_context->VideoProcessorSetStreamColorSpace(
       capture->processor.Get(), 0, &input_color_space);
-  if (FAILED(hr)) {
-    SetHrError(error, error_capacity,
-               "VideoProcessorSetStreamColorSpace", hr);
-    return false;
-  }
-  return true;
 }
 
 bool CreateVideoProcessor(Capture *capture, char *error,
@@ -285,15 +283,20 @@ bool CreateVideoProcessor(Capture *capture, char *error,
     return false;
   }
 
-  D3D11_VIDEO_PROCESSOR_COLOR_SPACE output_color_space{};
-  output_color_space.RGB_Range = 0;
-  hr = capture->video_context->VideoProcessorSetOutputColorSpace(
-      capture->processor.Get(), &output_color_space);
+  D3D11_QUERY_DESC output_query_desc{};
+  output_query_desc.Query = D3D11_QUERY_EVENT;
+  hr = capture->device->CreateQuery(
+      &output_query_desc, &capture->output_completion_query);
   if (FAILED(hr)) {
     SetHrError(error, error_capacity,
-               "VideoProcessorSetOutputColorSpace", hr);
+               "Create UVC output completion query", hr);
     return false;
   }
+
+  D3D11_VIDEO_PROCESSOR_COLOR_SPACE output_color_space{};
+  output_color_space.RGB_Range = 0;
+  capture->video_context->VideoProcessorSetOutputColorSpace(
+      capture->processor.Get(), &output_color_space);
 
   D3D11_TEXTURE2D_DESC output_desc{};
   output_desc.Width = capture->width;
@@ -372,8 +375,30 @@ bool ConvertToOutput(Capture *capture,
     SetHrError(error, error_capacity, "VideoProcessorBlt", hr);
     return false;
   }
-  // The following SetTexture call uses the same D3D11 immediate context.
-  // Keep commands ordered and let the renderer's flush submit the frame.
+  // Do not expose the shared BGRA texture while VideoProcessorBlt is still
+  // writing it. This event query is a GPU completion fence, not a CPU readback.
+  capture->context->End(capture->output_completion_query.Get());
+  capture->context->Flush();
+  const ULONGLONG deadline = GetTickCount64() + 2000;
+  HRESULT completion = capture->context->GetData(
+      capture->output_completion_query.Get(), nullptr, 0,
+      D3D11_ASYNC_GETDATA_DONOTFLUSH);
+  while (completion == S_FALSE && GetTickCount64() < deadline) {
+    Sleep(1);
+    completion = capture->context->GetData(
+        capture->output_completion_query.Get(), nullptr, 0,
+        D3D11_ASYNC_GETDATA_DONOTFLUSH);
+  }
+  if (completion == S_FALSE) {
+    SetError(error, error_capacity,
+             "Timed out waiting for UVC BGRA output completion");
+    return false;
+  }
+  if (FAILED(completion)) {
+    SetHrError(error, error_capacity,
+               "GetData(UVC BGRA output completion)", completion);
+    return false;
+  }
   return true;
 }
 
@@ -1029,11 +1054,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     // Configure the processor for this candidate before converting the probe
     // sample. Otherwise the first frame can be converted using the previous
     // candidate's/default BT.601 color-space state.
-    if (!SetVideoProcessorInputColorSpace(
-            &c, probe.type->Get(), error, error_capacity)) {
-      uvc_d3d11_close(handle);
-      return -1;
-    }
+    SetVideoProcessorInputColorSpace(&c, probe.type->Get());
 
     ComPtr<IMFSample> probe_sample;
     DWORD flags = 0;
@@ -1164,11 +1185,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
 
   // The direct-surface probe may select a different native subtype than the
   // initial upload preference. Apply color metadata from the final subtype.
-  if (!SetVideoProcessorInputColorSpace(
-          &c, handle->negotiated_type.Get(), error, error_capacity)) {
-    uvc_d3d11_close(handle);
-    return -1;
-  }
+  SetVideoProcessorInputColorSpace(&c, handle->negotiated_type.Get());
 
   *out_handle = handle;
   return 0;
