@@ -15,6 +15,7 @@
 #include <cwchar>
 #include <string>
 #include <vector>
+#include <deque>
 #include <new>
 
 #pragma comment(lib, "mfplat.lib")
@@ -47,6 +48,12 @@ void SetHrError(char *out, uint32_t capacity, const char *operation, HRESULT hr)
   SetError(out, capacity, message);
 }
 
+struct PendingDirectSample {
+  ComPtr<IMFSample> sample;
+  ComPtr<ID3D11VideoProcessorInputView> input_view;
+  ComPtr<ID3D11Query> completion_query;
+};
+
 struct Capture {
   bool com_initialized = false;
   bool mf_started = false;
@@ -74,6 +81,10 @@ struct Capture {
   ComPtr<ID3D11Texture2D> output_texture;
   ComPtr<ID3D11VideoProcessorOutputView> output_view;
   ComPtr<ID3D11Texture2D> staging_texture;
+  // Direct DXGI samples must stay alive until the GPU has finished the
+  // VideoProcessorBlt that reads their surfaces. SourceReader may recycle a
+  // sample's surface as soon as the final IMF sample/buffer reference drops.
+  std::deque<PendingDirectSample> pending_direct_samples;
 };
 
 bool EnsureCpuInputTexture(Capture *capture, char *error,
@@ -352,6 +363,56 @@ bool ConvertToOutput(Capture *capture,
   return true;
 }
 
+bool RetireCompletedDirectSamples(Capture *capture, char *error,
+                                   uint32_t error_capacity) {
+  while (!capture->pending_direct_samples.empty()) {
+    const auto &pending = capture->pending_direct_samples.front();
+    const HRESULT hr = capture->context->GetData(
+        pending.completion_query.Get(), nullptr, 0,
+        D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (hr == S_FALSE) break;
+    if (FAILED(hr)) {
+      SetHrError(error, error_capacity,
+                 "GetData(D3D11_QUERY_EVENT) for direct UVC sample", hr);
+      return false;
+    }
+    capture->pending_direct_samples.pop_front();
+  }
+  return true;
+}
+
+// Keep a bounded number of SourceReader samples in flight. If the GPU falls
+// behind, apply backpressure instead of allowing the camera's sample pool to
+// be exhausted or releasing a surface that the Video Processor still reads.
+bool WaitForDirectSampleSlot(Capture *capture, char *error,
+                             uint32_t error_capacity) {
+  constexpr size_t kMaxPendingDirectSamples = 4;
+  if (!RetireCompletedDirectSamples(capture, error, error_capacity)) {
+    return false;
+  }
+  while (capture->pending_direct_samples.size() >= kMaxPendingDirectSamples) {
+    capture->context->Flush();
+    const auto &pending = capture->pending_direct_samples.front();
+    const HRESULT hr = capture->context->GetData(
+        pending.completion_query.Get(), nullptr, 0,
+        D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (hr == S_FALSE) {
+      Sleep(1);
+      continue;
+    }
+    if (FAILED(hr)) {
+      SetHrError(error, error_capacity,
+                 "Wait for direct UVC sample GPU completion", hr);
+      return false;
+    }
+    capture->pending_direct_samples.pop_front();
+    if (!RetireCompletedDirectSamples(capture, error, error_capacity)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool TryDirectSample(Capture *capture, IMFSample *sample,
                      char *error, uint32_t error_capacity) {
   if (!sample) return false;
@@ -392,9 +453,32 @@ bool TryDirectSample(Capture *capture, IMFSample *sample,
                          &input_view, error, error_capacity)) {
       continue;
     }
+
+    // The GPU reads the DXGI surface asynchronously. Retain both the MF
+    // sample and its input view until an event query placed after the blit
+    // reports completion; otherwise SourceReader may recycle the surface
+    // while VideoProcessorBlt is still consuming it.
+    ComPtr<ID3D11Query> completion_query;
+    D3D11_QUERY_DESC query_desc{};
+    query_desc.Query = D3D11_QUERY_EVENT;
+    HRESULT query_hr = capture->device->CreateQuery(
+        &query_desc, &completion_query);
+    if (FAILED(query_hr)) {
+      SetHrError(error, error_capacity,
+                 "Create direct UVC sample completion query", query_hr);
+      continue;
+    }
     if (!ConvertToOutput(capture, input_view.Get(), error, error_capacity)) {
       continue;
     }
+    capture->context->End(completion_query.Get());
+
+    PendingDirectSample pending;
+    pending.sample = sample;
+    pending.input_view = input_view;
+    pending.completion_query = completion_query;
+    capture->pending_direct_samples.push_back(std::move(pending));
+
     capture->mode = kModeDirect;
     return true;
   }
@@ -1030,10 +1114,18 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   Capture &c = handle->capture;
   *out_texture = nullptr;
 
+  if (!RetireCompletedDirectSamples(&c, error, error_capacity)) {
+    return -1;
+  }
+
   if (handle->first_frame_ready) {
     handle->first_frame_ready = false;
     *out_texture = c.output_texture.Get();
     return 1;
+  }
+
+  if (!WaitForDirectSampleSlot(&c, error, error_capacity)) {
+    return -1;
   }
 
   DWORD stream_flags = 0;
@@ -1146,6 +1238,28 @@ extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque) {
   const bool mf_started = c.mf_started;
   const bool com_initialized = c.com_initialized;
   if (c.reader) c.reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
+
+  // Drain queued VideoProcessorBlt work before releasing the retained MF
+  // samples. A bounded timeout prevents shutdown from hanging forever if the
+  // device has been removed or the driver stops completing GPU work.
+  if (c.context && !c.pending_direct_samples.empty()) {
+    c.context->Flush();
+    const ULONGLONG deadline = GetTickCount64() + 2000;
+    while (!c.pending_direct_samples.empty() &&
+           GetTickCount64() < deadline) {
+      const auto &pending = c.pending_direct_samples.front();
+      const HRESULT query_hr = c.context->GetData(
+          pending.completion_query.Get(), nullptr, 0,
+          D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      if (query_hr == S_OK) {
+        c.pending_direct_samples.pop_front();
+      } else if (query_hr == S_FALSE) {
+        Sleep(1);
+      } else {
+        break;
+      }
+    }
+  }
   if (c.media_source) c.media_source->Shutdown();
   delete handle;
   if (mf_started) MFShutdown();
