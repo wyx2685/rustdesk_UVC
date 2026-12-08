@@ -262,7 +262,30 @@ impl Cameras {
 
     /// Return all camera modes that can be decoded into the RGBA preview texture.
     pub fn get_camera_formats(index: usize) -> ResultType<Vec<CameraFormat>> {
-        let index = CameraIndex::Index(index as u32);
+        Self::get_camera_formats_for_index(CameraIndex::Index(index as u32))
+    }
+
+    /// Enumerate formats for a selected device. Windows uses the Media Foundation
+    /// symbolic link so a camera reorder cannot silently change the selected device.
+    pub fn get_camera_formats_for_device(
+        index: usize,
+        stable_id: &str,
+    ) -> ResultType<Vec<CameraFormat>> {
+        #[cfg(target_os = "windows")]
+        let camera_index = if stable_id.is_empty() {
+            CameraIndex::Index(index as u32)
+        } else {
+            CameraIndex::String(stable_id.to_owned())
+        };
+        #[cfg(not(target_os = "windows"))]
+        let camera_index = {
+            let _ = stable_id;
+            CameraIndex::Index(index as u32)
+        };
+        Self::get_camera_formats_for_index(camera_index)
+    }
+
+    fn get_camera_formats_for_index(index: CameraIndex) -> ResultType<Vec<CameraFormat>> {
         let mut camera = Self::create_camera(&index)?;
         let mut formats = camera.compatible_camera_formats()?;
         formats.retain(|format| {
@@ -300,6 +323,7 @@ impl Cameras {
     /// Create a capturer using an explicitly selected camera mode.
     pub fn get_capturer_with_format(
         current: usize,
+        stable_id: &str,
         width: u32,
         height: u32,
         fps: u32,
@@ -310,7 +334,18 @@ impl Cameras {
             Err(e) => bail!("Invalid UVC pixel format: {e}"),
         };
         let format = CameraFormat::new_from(width, height, frame_format, fps);
-        Ok(Box::new(CameraCapturer::new_with_format(current, format)?))
+        #[cfg(target_os = "windows")]
+        let camera_index = if stable_id.is_empty() {
+            CameraIndex::Index(current as u32)
+        } else {
+            CameraIndex::String(stable_id.to_owned())
+        };
+        #[cfg(not(target_os = "windows"))]
+        let camera_index = {
+            let _ = stable_id;
+            CameraIndex::Index(current as u32)
+        };
+        Ok(Box::new(CameraCapturer::new_with_format(camera_index, format)?))
     }
 
 }
@@ -361,8 +396,7 @@ impl CameraCapturer {
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    fn new_with_format(current: usize, format: CameraFormat) -> ResultType<Self> {
-        let index = CameraIndex::Index(current as u32);
+    fn new_with_format(index: CameraIndex, format: CameraFormat) -> ResultType<Self> {
         let camera = Cameras::create_camera_with_format(&index, Some(format))?;
         Ok(CameraCapturer {
             camera,
