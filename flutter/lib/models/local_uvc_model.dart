@@ -294,7 +294,10 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     isLoadingFormats = true;
     if (!_disposed) notifyListeners();
     try {
-      final raw = await bind.localUvcFormats(index: device.index);
+      final raw = await bind.localUvcFormats(
+        index: device.index,
+        stableId: device.id,
+      );
       final values = jsonDecode(raw) as List<dynamic>;
       formats = values
           .map((value) =>
