@@ -369,8 +369,6 @@ struct UvcD3D11RuntimeStats {
     no_writable_slot: u64,
     blocked_gpu_slots: u64,
     blocked_ready_slots: u64,
-    blocked_handoff_slots: u64,
-    blocked_consumer_slots: u64,
     blits_submitted: u64,
     query_pending_polls: u64,
     queries_completed: u64,
@@ -379,8 +377,6 @@ struct UvcD3D11RuntimeStats {
     pending_slots_peak: u64,
     outputs_handed_out: u64,
     ready_frames_dropped: u64,
-    marks_submitted: u64,
-    marks_missed: u64,
     sample_timestamp_delta_count: u64,
     sample_timestamp_delta_total_100ns: u64,
     sample_timestamp_delta_min_100ns: u64,
@@ -406,7 +402,6 @@ extern "C" {
         error: *mut c_char,
         error_capacity: u32,
     ) -> i32;
-    fn uvc_d3d11_mark_submitted(handle: *mut c_void, texture: *mut c_void);
     fn uvc_d3d11_get_stats(handle: *mut c_void, out_stats: *mut UvcD3D11RuntimeStats);
     fn uvc_d3d11_readback(
         handle: *mut c_void,
@@ -2258,7 +2253,7 @@ fn local_uvc_start_d3d11_inner(
                         let sample_dt_max_ms = native.sample_timestamp_delta_max_100ns as f64
                             / 10_000.0;
                         log::info!(
-                            "[UVC-GPU] Native: read_sample_calls={}, read_sample_avg_ms={:.2}, read_sample_max_ms={}, samples={}, null_samples={}, stream_ticks={}, no_slot={}, blocked_gpu_slots={}, blocked_ready_slots={}, blocked_handoff_slots={}, blocked_consumer_slots={}, blits={}, query_pending_polls={}, query_completed={}, query_avg_ms={:.2}, query_max_ms={}, pending_peak={}, handed_out={}, ready_dropped={}, marks_submitted={}, marks_missed={}, sample_dt_avg_ms={:.2}, sample_dt_min_ms={:.2}, sample_dt_max_ms={:.2}",
+                            "[UVC-GPU] Native: read_sample_calls={}, read_sample_avg_ms={:.2}, read_sample_max_ms={}, samples={}, null_samples={}, stream_ticks={}, no_slot={}, blocked_gpu_slots={}, blocked_ready_slots={}, blits={}, query_pending_polls={}, query_completed={}, query_avg_ms={:.2}, query_max_ms={}, pending_peak={}, handed_out={}, ready_dropped={}, sample_dt_avg_ms={:.2}, sample_dt_min_ms={:.2}, sample_dt_max_ms={:.2}",
                             native.read_sample_calls,
                             native.read_sample_total_ms as f64 / native.read_sample_calls.max(1) as f64,
                             native.read_sample_max_ms,
@@ -2268,8 +2263,6 @@ fn local_uvc_start_d3d11_inner(
                             native.no_writable_slot,
                             native.blocked_gpu_slots,
                             native.blocked_ready_slots,
-                            native.blocked_handoff_slots,
-                            native.blocked_consumer_slots,
                             native.blits_submitted,
                             native.query_pending_polls,
                             native.queries_completed,
@@ -2278,8 +2271,6 @@ fn local_uvc_start_d3d11_inner(
                             native.pending_slots_peak,
                             native.outputs_handed_out,
                             native.ready_frames_dropped,
-                            native.marks_submitted,
-                            native.marks_missed,
                             sample_dt_avg_ms,
                             sample_dt_min_ms,
                             sample_dt_max_ms,
@@ -2339,7 +2330,6 @@ fn local_uvc_start_d3d11_inner(
                 let set_texture_started = std::time::Instant::now();
                 unsafe {
                     set_texture(output_ptr as *mut c_void, texture);
-                    uvc_d3d11_mark_submitted(handle as *mut c_void, texture);
                 }
                 let set_texture_elapsed = set_texture_started.elapsed();
                 stats_set_calls += 1;
