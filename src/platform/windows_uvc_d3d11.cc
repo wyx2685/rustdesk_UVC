@@ -11,6 +11,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <new>
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
@@ -20,6 +21,8 @@
 #pragma comment(lib, "ole32.lib")
 
 using Microsoft::WRL::ComPtr;
+
+extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque);
 
 namespace {
 enum CaptureMode : int32_t {
@@ -144,21 +147,19 @@ bool CreateVideoProcessor(Capture *capture, char *error, uint32_t error_capacity
   }
 
   UINT input_support = 0;
-  hr = capture->video_device->CheckVideoProcessorFormat(
-      capture->processor_enum.Get(), capture->input_format, &input_support);
-  if (FAILED(hr) || !(input_support & D3D11_VIDEO_PROCESSOR_FORMAT支持_INPUT)) {
-    // The macro below is replaced by the SDK's INPUT flag in the expression
-    // immediately following this block.
-  }
-  if (FAILED(hr) || !(input_support & D3D11_VIDEO_PROCESSOR_FORMAT支持_INPUT)) {
-    SetError(error, error_capacity, "D3D11 video processor does not support the selected input format");
+  hr = capture->processor_enum->CheckVideoProcessorFormat(
+      capture->input_format, &input_support);
+  if (FAILED(hr) ||
+      !(input_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
+    SetError(error, error_capacity,
+             "D3D11 video processor does not support the selected input format");
     return false;
   }
 
   UINT output_support = 0;
-  hr = capture->video_device->CheckVideoProcessorFormat(
-      capture->processor_enum.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, &output_support);
-  if (FAILED(hr) || !(output_support & D3D11_VIDEO_PROCESSOR_FORMAT支持_OUTPUT)) {
+  hr = capture->processor_enum->CheckVideoProcessorFormat(
+      DXGI_FORMAT_B8G8R8A8_UNORM, &output_support);
+  if (FAILED(hr) || !(output_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
     SetError(error, error_capacity, "D3D11 video processor does not support BGRA8 output");
     return false;
   }
@@ -604,9 +605,11 @@ extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque) {
   if (!opaque) return;
   auto *handle = static_cast<UvcD3D11CaptureHandle *>(opaque);
   auto &c = handle->capture;
+  const bool mf_started = c.mf_started;
+  const bool com_initialized = c.com_initialized;
   if (c.reader) c.reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
   if (c.media_source) c.media_source->Shutdown();
   delete handle;
-  if (c.mf_started) MFShutdown();
-  if (c.com_initialized) CoUninitialize();
+  if (mf_started) MFShutdown();
+  if (com_initialized) CoUninitialize();
 }
