@@ -119,9 +119,10 @@ bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
       if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
       DXGI_ADAPTER_DESC1 desc{};
       if (SUCCEEDED(adapter->GetDesc1(&desc))) {
-        const int64_t luid =
-            (static_cast<int64_t>(desc.AdapterLuid.HighPart) << 32) |
+        const uint64_t luid_bits =
+            (static_cast<uint64_t>(static_cast<uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
             static_cast<uint32_t>(desc.AdapterLuid.LowPart);
+        const int64_t luid = static_cast<int64_t>(luid_bits);
         if (luid == adapter_luid && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
           selected_adapter = adapter;
           break;
