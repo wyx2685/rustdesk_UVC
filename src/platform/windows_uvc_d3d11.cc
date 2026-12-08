@@ -1264,7 +1264,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   }
   c.mode = c.input_format == DXGI_FORMAT_YUY2
       ? kModeUploadYuy2 : kModeUploadNv12;
-  *out_texture = c.output_texture.Get();
+  *out_texture = c.output_textures[c.current_output_index].Get();
   return 1;
 }
 
