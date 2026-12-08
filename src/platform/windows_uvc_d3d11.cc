@@ -376,25 +376,42 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
   BYTE *data = nullptr;
   DWORD max_length = 0;
   DWORD current_length = 0;
-  hr = buffer->Lock(&data, &max_length, &current_length);
-  if (FAILED(hr) || !data) {
-    SetHrError(error, error_capacity, "IMFMediaBuffer::Lock", hr);
-    return false;
+  LONG stride = 0;
+  bool locked_2d = false;
+  ComPtr<IMF2DBuffer> buffer_2d;
+  if (SUCCEEDED(buffer.As(&buffer_2d)) &&
+      SUCCEEDED(buffer_2d->Lock2D(&data, &stride)) && data) {
+    locked_2d = true;
+    buffer_2d->GetContiguousLength(&current_length);
+  } else {
+    hr = buffer->Lock(&data, &max_length, &current_length);
+    if (FAILED(hr) || !data) {
+      SetHrError(error, error_capacity, "IMFMediaBuffer::Lock/IMF2DBuffer::Lock2D", hr);
+      return false;
+    }
   }
 
-  UINT32 stride_u = 0;
-  LONG stride = static_cast<LONG>(capture->width *
-      (capture->input_format == DXGI_FORMAT_YUY2 ? 2 : 1));
-  if (SUCCEEDED(media_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_u))) {
-    stride = static_cast<LONG>(stride_u);
+  if (stride == 0) {
+    UINT32 stride_u = 0;
+    stride = static_cast<LONG>(capture->width *
+        (capture->input_format == DXGI_FORMAT_YUY2 ? 2 : 1));
+    if (SUCCEEDED(media_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_u))) {
+      stride = static_cast<LONG>(stride_u);
+    }
   }
-  if (stride < 0) stride = -stride;
+  if (stride < 0) {
+    if (locked_2d) buffer_2d->Unlock2D();
+    else buffer->Unlock();
+    SetError(error, error_capacity, "Negative MF sample stride is not supported by the D3D11 upload path");
+    return false;
+  }
   const UINT64 required = capture->input_format == DXGI_FORMAT_NV12
       ? static_cast<UINT64>(stride) * capture->height * 3 / 2
       : static_cast<UINT64>(stride) * capture->height;
 
   if (current_length < required) {
-    buffer->Unlock();
+    if (locked_2d) buffer_2d->Unlock2D();
+    else buffer->Unlock();
     SetError(error, error_capacity, "MF sample is shorter than the negotiated YUY2/NV12 frame");
     return false;
   }
@@ -402,7 +419,8 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
   capture->context->UpdateSubresource(
       capture->cpu_input_texture.Get(), 0, nullptr, data,
       static_cast<UINT>(stride), static_cast<UINT>(required));
-  buffer->Unlock();
+  if (locked_2d) buffer_2d->Unlock2D();
+  else buffer->Unlock();
 
   ComPtr<ID3D11VideoProcessorInputView> input_view;
   if (!CreateInputView(capture, capture->cpu_input_texture.Get(), 0,
