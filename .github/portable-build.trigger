@@ -26,3 +26,4 @@ build-request: 2026-12-08-uvc-fail-closed-on-output-fence-errors
 build-request: 2026-12-08-uvc-async-output-slot-polling
 build-request: 2026-12-08-uvc-async-output-slot-input-view-lifetime
 build-request: 2026-12-09-uvc-native-slot-pressure-diagnostics
+build-request: 2026-12-09-uvc-seven-slot-ring
