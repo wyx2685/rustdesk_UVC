@@ -10,6 +10,12 @@ fn build_windows() {
     }
     build.file(file).file(file2).file(file3).compile("windows");
     println!("cargo:rustc-link-lib=WtsApi32");
+    println!("cargo:rustc-link-lib=mfplat");
+    println!("cargo:rustc-link-lib=mfreadwrite");
+    println!("cargo:rustc-link-lib=mfuuid");
+    println!("cargo:rustc-link-lib=d3d11");
+    println!("cargo:rustc-link-lib=dxgi");
+    println!("cargo:rustc-link-lib=ole32");
     println!("cargo:rerun-if-changed={}", file);
     println!("cargo:rerun-if-changed={}", file2);
     println!("cargo:rerun-if-changed={}", file3);
