@@ -299,7 +299,11 @@ bool CreateVideoProcessor(Capture *capture, char *error,
     return false;
   }
 
-  return EnsureCpuInputTexture(capture, error, error_capacity);
+  // Do not allocate the CPU-upload texture during initialization. The
+  // preferred DXGI-surface path does not need it, and a failed decoder-bind
+  // allocation must not prevent an otherwise valid direct-surface capture.
+  // UploadCpuSample creates it lazily only if CPU-backed samples are used.
+  return true;
 }
 
 bool CreateInputView(Capture *capture, ID3D11Texture2D *texture,
