@@ -108,7 +108,13 @@ impl Cameras {
         }
     }
 
+    /// Enumerate camera display information using the same implementation as
+    /// all_info_with_ids, discarding the stable identifiers for legacy callers.
     pub fn all_info() -> ResultType<Vec<DisplayInfo>> {
+        Self::all_info_with_ids().map(|(displays, _)| displays)
+    }
+
+    pub fn all_info_with_ids() -> ResultType<(Vec<DisplayInfo>, Vec<String>)> {
         #[cfg(target_os = "macos")]
         if !is_camera_supported() {
             return Ok(Vec::new());
@@ -117,6 +123,15 @@ impl Cameras {
         ensure_macos_camera_permission()?;
         match query(ApiBackend::Auto) {
             Ok(cameras) => {
+                let camera_ids = cameras
+                    .iter()
+                    .map(|camera| {
+                        #[cfg(target_os = "windows")]
+                        { camera.misc().to_owned() }
+                        #[cfg(not(target_os = "windows"))]
+                        { format!("{:?}", camera.index()) }
+                    })
+                    .collect::<Vec<_>>();
                 let mut camera_displays = SYNC_CAMERA_DISPLAYS.lock().unwrap();
                 camera_displays.clear();
                 // FIXME: nokhwa returns duplicate info for one physical camera on linux for now.
@@ -183,7 +198,7 @@ impl Cameras {
                         }
                     }
                 }
-                Ok(camera_displays.clone())
+                Ok((camera_displays.clone(), camera_ids))
             }
             Err(e) => {
                 bail!("Query cameras error: {}", e)
