@@ -337,6 +337,36 @@ pub type FlutterGpuTextureRendererPluginCApiSetTexture =
 #[cfg(feature = "vram")]
 pub type FlutterGpuTextureRendererPluginCApiGetAdapterLuid = unsafe extern "C" fn() -> i64;
 
+#[cfg(all(target_os = "windows", feature = "vram"))]
+extern "C" {
+    fn uvc_d3d11_open(
+        camera_index: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        adapter_luid: i64,
+        preferred_format: *const c_char,
+        out_handle: *mut *mut c_void,
+        error: *mut c_char,
+        error_capacity: u32,
+    ) -> i32;
+    fn uvc_d3d11_read(
+        handle: *mut c_void,
+        out_texture: *mut *mut c_void,
+        error: *mut c_char,
+        error_capacity: u32,
+    ) -> i32;
+    fn uvc_d3d11_readback(
+        handle: *mut c_void,
+        destination: *mut u8,
+        destination_capacity: u32,
+        error: *mut c_char,
+        error_capacity: u32,
+    ) -> i32;
+    fn uvc_d3d11_get_mode(handle: *mut c_void) -> i32;
+    fn uvc_d3d11_close(handle: *mut c_void);
+}
+
 pub(super) type TextureRgbaPtr = usize;
 
 struct DisplaySessionInfo {
@@ -2011,12 +2041,332 @@ impl LocalUvcRecorder {
     }
 }
 
+
+#[cfg(all(target_os = "windows", feature = "vram"))]
+fn local_uvc_start_d3d11_inner(
+    index: usize,
+    gpu_output_ptr: usize,
+    width: u32,
+    height: u32,
+    fps: u32,
+    preferred_format: String,
+    owner: Option<SessionID>,
+) -> ResultType<()> {
+    use std::ffi::{CStr, CString};
+
+    if gpu_output_ptr == 0 {
+        bail!("Invalid UVC GPU texture output pointer");
+    }
+    let mut capture_slot = LOCAL_UVC_CAPTURE.lock().unwrap();
+    if capture_slot.is_some() {
+        bail!("Another UVC preview is already active in this client");
+    }
+    LOCAL_UVC_FRAME_COUNT.store(0, Ordering::Relaxed);
+
+    let (set_texture, adapter_luid) = match &*TEXTURE_GPU_RENDERER_PLUGIN {
+        Ok(lib) => unsafe {
+            let set_texture = lib
+                .symbol::<FlutterGpuTextureRendererPluginCApiSetTexture>(
+                    "FlutterGpuTextureRendererPluginCApiSetTexture",
+                )
+                .map_err(|e| anyhow!("GPU renderer SetTexture entry point unavailable: {e}"))?;
+            let get_adapter_luid = lib
+                .symbol::<FlutterGpuTextureRendererPluginCApiGetAdapterLuid>(
+                    "FlutterGpuTextureRendererPluginCApiGetAdapterLuid",
+                )
+                .map_err(|e| anyhow!("GPU renderer adapter LUID entry point unavailable: {e}"))?;
+            (*set_texture, (*get_adapter_luid)())
+        },
+        Err(e) => bail!("Failed to load Flutter GPU texture renderer plugin: {e}"),
+    };
+
+    let preferred_format = CString::new(preferred_format)
+        .map_err(|_| anyhow!("Invalid UVC pixel format"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let screenshot_request = Arc::new(std::sync::Mutex::new(None::<SessionID>));
+    let thread_screenshot_request = screenshot_request.clone();
+    let recording_requested = Arc::new(AtomicBool::new(false));
+    let thread_recording_requested = recording_requested.clone();
+    let recording_context = Arc::new(std::sync::Mutex::new(None::<(SessionID, String)>));
+    let thread_recording_context = recording_context.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+    let output_ptr = gpu_output_ptr;
+    let thread = std::thread::Builder::new()
+        .name("local-uvc-d3d11-capture".to_owned())
+        .spawn(move || {
+            let mut error = [0i8; 1024];
+            let mut raw_handle: *mut c_void = std::ptr::null_mut();
+            let open_result = unsafe {
+                uvc_d3d11_open(
+                    index as u32,
+                    width,
+                    height,
+                    fps,
+                    adapter_luid,
+                    preferred_format.as_ptr(),
+                    &mut raw_handle,
+                    error.as_mut_ptr(),
+                    error.len() as u32,
+                )
+            };
+            if open_result != 0 || raw_handle.is_null() {
+                let message = unsafe { CStr::from_ptr(error.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                let _ = ready_tx.send(Err(if message.is_empty() {
+                    "Failed to initialize Media Foundation D3D11 capture".to_owned()
+                } else {
+                    message
+                }));
+                return;
+            }
+
+            // The native handle is created, used and destroyed on this capture
+            // thread so COM apartment ownership remains consistent.
+            let handle = raw_handle as usize;
+            let mut ready_tx = Some(ready_tx);
+            let mut local_recorder: Option<LocalUvcRecorder> = None;
+            let mut recorder_session: Option<SessionID> = None;
+            let byte_len = match (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+            {
+                Some(n) if n <= u32::MAX as usize => n,
+                _ => {
+                    let _ = ready_tx.take().map(|tx| {
+                        let _ = tx.send(Err("Invalid UVC D3D11 frame dimensions".to_owned()));
+                    });
+                    unsafe { uvc_d3d11_close(handle as *mut c_void) };
+                    return;
+                }
+            };
+
+            while !thread_stop.load(Ordering::Relaxed) {
+                let mut texture: *mut c_void = std::ptr::null_mut();
+                error.fill(0);
+                let read_result = unsafe {
+                    uvc_d3d11_read(
+                        handle as *mut c_void,
+                        &mut texture,
+                        error.as_mut_ptr(),
+                        error.len() as u32,
+                    )
+                };
+                if read_result == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
+                if read_result < 0 || texture.is_null() {
+                    let message = unsafe { CStr::from_ptr(error.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    let message = if message.is_empty() {
+                        "Media Foundation D3D11 frame acquisition failed".to_owned()
+                    } else {
+                        message
+                    };
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err(message.clone()));
+                    } else {
+                        log::error!("Local UVC D3D11 capture stopped: {message}");
+                    }
+                    break;
+                }
+
+                unsafe {
+                    set_texture(output_ptr as *mut c_void, texture);
+                }
+
+                if let Some(tx) = ready_tx.take() {
+                    let mode = unsafe { uvc_d3d11_get_mode(handle as *mut c_void) };
+                    let mode_name = match mode {
+                        1 => "D3D11_DIRECT",
+                        2 => "GPU_UPLOAD_YUY2",
+                        3 => "GPU_UPLOAD_NV12",
+                        _ => "D3D11_GPU",
+                    };
+                    log::info!(
+                        "Local UVC capture active: {mode_name}, {}x{}@{}",
+                        width,
+                        height,
+                        fps
+                    );
+                    let _ = tx.send(Ok(()));
+                }
+
+                let screenshot_sid = thread_screenshot_request.lock().unwrap().take();
+                let should_record = thread_recording_requested.load(Ordering::Relaxed);
+                if screenshot_sid.is_some() || should_record {
+                    let mut bgra = vec![0u8; byte_len];
+                    error.fill(0);
+                    let readback_result = unsafe {
+                        uvc_d3d11_readback(
+                            handle as *mut c_void,
+                            bgra.as_mut_ptr(),
+                            bgra.len() as u32,
+                            error.as_mut_ptr(),
+                            error.len() as u32,
+                        )
+                    };
+                    if readback_result == 0 {
+                        // The staging texture is BGRA8; the existing screenshot
+                        // and recorder pipeline consumes RGBA8.
+                        for pixel in bgra.chunks_exact_mut(4) {
+                            pixel.swap(0, 2);
+                        }
+
+                        if let Some(sid) = screenshot_sid {
+                            let screenshot_data = bgra.clone();
+                            let screenshot_width = width;
+                            let screenshot_height = height;
+                            let _ = std::thread::Builder::new()
+                                .name("local-uvc-d3d11-screenshot".to_owned())
+                                .spawn(move || {
+                                    let result = (|| -> ResultType<Vec<u8>> {
+                                        let rgba = image::RgbaImage::from_raw(
+                                            screenshot_width,
+                                            screenshot_height,
+                                            screenshot_data,
+                                        ).ok_or_else(|| anyhow!("Invalid UVC screenshot frame"))?;
+                                        let mut cursor = std::io::Cursor::new(Vec::new());
+                                        image::DynamicImage::ImageRgba8(rgba)
+                                            .write_to(&mut cursor, image::ImageOutputFormat::Png)?;
+                                        Ok(cursor.into_inner())
+                                    })();
+                                    let message = match result {
+                                        Ok(png) => {
+                                            crate::client::screenshot::set_screenshot(
+                                                bytes::Bytes::from(png),
+                                            );
+                                            String::new()
+                                        }
+                                        Err(e) => e.to_string(),
+                                    };
+                                    if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                                        session.ui_handler.handle_screenshot_resp(
+                                            sid.to_string(),
+                                            message,
+                                        );
+                                    }
+                                });
+                        }
+
+                        if should_record && local_recorder.is_none() {
+                            let context = thread_recording_context.lock().unwrap().clone();
+                            if let Some((sid, peer_id)) = context {
+                                match LocalUvcRecorder::new(width as usize, height as usize, peer_id) {
+                                    Ok(recorder) => {
+                                        local_recorder = Some(recorder);
+                                        recorder_session = Some(sid);
+                                    }
+                                    Err(e) => {
+                                        log::error!("Failed to start local UVC recording: {e}");
+                                        thread_recording_requested.store(false, Ordering::Relaxed);
+                                        if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                                            session.ui_handler.update_record_status(false);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !should_record && local_recorder.is_some() {
+                            local_recorder = None;
+                            recorder_session = None;
+                        }
+
+                        if let Some(recorder) = local_recorder.as_mut() {
+                            let frame = scrap::PixelBuffer::new(
+                                &bgra,
+                                scrap::Pixfmt::RGBA,
+                                width as usize,
+                                height as usize,
+                            );
+                            if let Err(e) = recorder.write_frame(&frame) {
+                                log::error!("Local UVC D3D11 recording stopped: {e}");
+                                local_recorder.take();
+                                thread_recording_requested.store(false, Ordering::Relaxed);
+                                if let Some(sid) = recorder_session.take() {
+                                    if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                                        session.ui_handler.update_record_status(false);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let message = unsafe { CStr::from_ptr(error.as_ptr()) }
+                            .to_string_lossy()
+                            .into_owned();
+                        log::warn!("Local UVC D3D11 readback failed: {message}");
+                        if let Some(sid) = screenshot_sid {
+                            if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                                session.ui_handler.handle_screenshot_resp(
+                                    sid.to_string(),
+                                    if message.is_empty() { "UVC screenshot readback failed".to_owned() } else { message.clone() },
+                                );
+                            }
+                        }
+                    }
+                } else if local_recorder.is_some() {
+                    local_recorder = None;
+                    recorder_session = None;
+                }
+
+                LOCAL_UVC_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err("UVC D3D11 capture stopped before the first frame".to_owned()));
+            }
+            unsafe { uvc_d3d11_close(handle as *mut c_void) };
+        })
+        .map_err(|e| anyhow!("Failed to start UVC D3D11 capture thread: {e}"))?;
+
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(Ok(())) => {
+            *capture_slot = Some(LocalUvcCapture {
+                stop,
+                thread: Some(thread),
+                owner,
+                screenshot_request,
+                recording_requested,
+                recording_context,
+            });
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = thread.join();
+            bail!("Failed to start UVC D3D11 capture: {e}");
+        }
+        Err(e) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = thread.join();
+            bail!("Timed out waiting for the first UVC D3D11 frame: {e}");
+        }
+    }
+}
+
 fn local_uvc_start_inner(
     index: usize,
     texture_ptr: usize,
     requested_format: Option<(u32, u32, u32, String)>,
     owner: Option<SessionID>,
 ) -> ResultType<()> {
+    #[cfg(all(target_os = "windows", feature = "vram"))]
+    if let Some((width, height, fps, format)) = requested_format.as_ref() {
+        if let Some(preferred_format) = format.strip_prefix("gpu:") {
+            return local_uvc_start_d3d11_inner(
+                index,
+                texture_ptr,
+                *width,
+                *height,
+                *fps,
+                preferred_format.to_owned(),
+                owner,
+            );
+        }
+    }
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         use scrap::TraitPixelBuffer;
