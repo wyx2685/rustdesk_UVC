@@ -444,7 +444,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
                 width: chosenFormat.width,
                 height: chosenFormat.height,
                 fps: chosenFormat.fps,
-                pixelFormat: 'gpu:\${chosenFormat.pixelFormat}',
+                pixelFormat: 'gpu:${chosenFormat.pixelFormat}',
                 texturePtr: output,
                 owner: sessionId,
               );
