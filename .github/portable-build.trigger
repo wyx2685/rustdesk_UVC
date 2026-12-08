@@ -6,3 +6,4 @@ build-request: 2026-12-08-uvc-ffi-and-stable-device-flow
 build-request: 2026-12-08-native-media-types-and-device-id-flow
 build-request: 2026-12-08-final-uvc-static-review-pass
 build-request: 2026-12-08-interlace-metadata-fix
+build-request: 2026-12-08-uvc-subtype-match-diagnostics
