@@ -433,7 +433,16 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       // Prefer the existing RustDesk D3D11 texture renderer on Windows. The
       // native backend attempts MF DXGI surfaces first, then YUY2/NV12 GPU
       // upload. Any startup failure falls back to the stable RGBA path below.
-      if (isWindows && bind.mainHasGpuTextureRender()) {
+      if (isWindows) {
+        // Do not gate this attempt on mainHasGpuTextureRender(): that capability
+        // flag can be false even when the D3D11 texture plugin is available.
+        // registerTexture/output are the authoritative runtime checks; failures
+        // are caught below and retain the stable RGBA fallback.
+        final gpuCapability = bind.mainHasGpuTextureRender();
+        debugPrint(
+          '[UVC-GPU] Attempting D3D11 renderer; '
+          'mainHasGpuTextureRender=$gpuCapability',
+        );
         try {
           gpuId = await _gpuRenderer.registerTexture() ?? -1;
           if (gpuId >= 0) {
@@ -449,6 +458,10 @@ class LocalUvcPreviewModel extends ChangeNotifier {
                 owner: sessionId,
               );
               if (gpuError.isEmpty) {
+                debugPrint(
+                  '[UVC-GPU] Native D3D11 capture started: '
+                  '${chosenFormat.width}x${chosenFormat.height}@${chosenFormat.fps}',
+                );
                 nativeStarted = true;
                 activeTextureId = gpuId;
                 _gpuTextureId = gpuId;
@@ -460,7 +473,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
             }
           }
         } catch (e) {
-          debugPrint('UVC D3D11 path unavailable; falling back to RGBA: $e');
+          debugPrint('[UVC-GPU] D3D11 unavailable; falling back to RGBA: $e');
           if (gpuId >= 0) {
             try {
               await _gpuRenderer.unregisterTexture(gpuId);
