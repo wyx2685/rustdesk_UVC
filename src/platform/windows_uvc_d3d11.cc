@@ -620,15 +620,19 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   };
   for (const auto &probe : probes) {
     if (!probe.type->Get() || !probe.supported) continue;
+    c.reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
     hr = c.reader->SetCurrentMediaType(
         MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, probe.type->Get());
     if (FAILED(hr)) continue;
     ComPtr<IMFSample> probe_sample;
     DWORD flags = 0;
     LONGLONG timestamp = 0;
-    hr = c.reader->ReadSample(
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
-        &flags, &timestamp, &probe_sample);
+    for (int attempt = 0; attempt < 5 && !probe_sample; ++attempt) {
+      hr = c.reader->ReadSample(
+          MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
+          &flags, &timestamp, &probe_sample);
+      if (FAILED(hr)) break;
+    }
     if (SUCCEEDED(hr) && probe_sample &&
         TryDirectSample(&c, probe_sample.Get(), error, error_capacity)) {
       handle->negotiated_type = *probe.type;
@@ -649,6 +653,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       uvc_d3d11_close(handle);
       return -1;
     }
+    c.reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
     hr = c.reader->SetCurrentMediaType(
         MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
         handle->negotiated_type.Get());
