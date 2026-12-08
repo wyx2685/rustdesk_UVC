@@ -171,6 +171,16 @@ bool CreateVideoProcessor(Capture *capture, char *error, uint32_t error_capacity
     return false;
   }
 
+  D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
+  input_color_space.YCbCr_Matrix = 1;  // BT.709 for HD/UHD capture modes.
+  input_color_space.Nominal_Range = 2; // Studio range (16-235).
+  capture->video_context->VideoProcessorSetStreamColorSpace(
+      capture->processor.Get(), 0, &input_color_space);
+  D3D11_VIDEO_PROCESSOR_COLOR_SPACE output_color_space{};
+  output_color_space.RGB_Range = 0;
+  capture->video_context->VideoProcessorSetOutputColorSpace(
+      capture->processor.Get(), &output_color_space);
+
   D3D11_TEXTURE2D_DESC output_desc{};
   output_desc.Width = capture->width;
   output_desc.Height = capture->height;
@@ -259,7 +269,8 @@ bool ConvertToOutput(Capture *capture,
     SetHrError(error, error_capacity, "VideoProcessorBlt", hr);
     return false;
   }
-  capture->context->Flush();
+  // The following SetTexture call uses the same D3D11 immediate context.
+  // Keep commands ordered and let the renderer's flush submit the frame.
   return true;
 }
 
@@ -426,6 +437,10 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   }
 
   struct Candidate { const GUID *subtype; DXGI_FORMAT format; const char *name; };
+  // The capture policy is deliberately YUY2 first, then NV12. The preferred
+  // UI format is diagnostic only: the backend can use another native subtype
+  // at the same requested dimensions/rate if the camera exposes it.
+  (void)preferred_format;
   const Candidate candidates[] = {
       {&MFVideoFormat_YUY2, DXGI_FORMAT_YUY2, "YUY2"},
       {&MFVideoFormat_NV12, DXGI_FORMAT_NV12, "NV12"},
