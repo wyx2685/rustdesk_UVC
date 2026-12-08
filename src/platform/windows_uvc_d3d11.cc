@@ -171,8 +171,43 @@ bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
   return true;
 }
 
-bool CreateVideoProcessor(Capture *capture, IMFMediaType *media_type,
-                          char *error, uint32_t error_capacity) {
+void SetVideoProcessorInputColorSpace(Capture *capture,
+                                        IMFMediaType *media_type) {
+  D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
+  // Honor native Media Foundation metadata. Unknown matrix follows MF's
+  // documented BT.709 default; unknown nominal range leaves D3D11's default.
+  UINT32 yuv_matrix = MFVideoTransferMatrix_Unknown;
+  if (media_type &&
+      SUCCEEDED(media_type->GetUINT32(MF_MT_YUV_MATRIX, &yuv_matrix))) {
+    input_color_space.YCbCr_Matrix =
+        yuv_matrix == MFVideoTransferMatrix_BT601 ? 0 : 1;
+  } else {
+    input_color_space.YCbCr_Matrix = 1;
+  }
+
+  UINT32 nominal_range = MFNominalRange_Unknown;
+  if (media_type &&
+      SUCCEEDED(media_type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &nominal_range))) {
+    if (nominal_range == MFNominalRange_16_235) {
+      input_color_space.Nominal_Range =
+          D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    } else if (nominal_range == MFNominalRange_0_255) {
+      input_color_space.Nominal_Range =
+          D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    } else {
+      input_color_space.Nominal_Range =
+          D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
+    }
+  } else {
+    input_color_space.Nominal_Range =
+        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
+  }
+  capture->video_context->VideoProcessorSetStreamColorSpace(
+      capture->processor.Get(), 0, &input_color_space);
+}
+
+bool CreateVideoProcessor(Capture *capture, char *error,
+                          uint32_t error_capacity) {
   D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
   content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
   content.InputFrameRate.Numerator = capture->fps;
@@ -230,38 +265,6 @@ bool CreateVideoProcessor(Capture *capture, IMFMediaType *media_type,
     return false;
   }
 
-  D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
-  // Honor the native Media Foundation metadata instead of assuming every
-  // camera mode is BT.709 limited-range. Unknown matrix follows MF's BT.709
-  // default; unknown nominal range leaves the D3D11 driver default (studio).
-  UINT32 yuv_matrix = MFVideoTransferMatrix_Unknown;
-  if (media_type &&
-      SUCCEEDED(media_type->GetUINT32(MF_MT_YUV_MATRIX, &yuv_matrix))) {
-    input_color_space.YCbCr_Matrix =
-        yuv_matrix == MFVideoTransferMatrix_BT601 ? 0 : 1;
-  } else {
-    input_color_space.YCbCr_Matrix = 1;
-  }
-
-  UINT32 nominal_range = MFNominalRange_Unknown;
-  if (media_type &&
-      SUCCEEDED(media_type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &nominal_range))) {
-    if (nominal_range == MFNominalRange_16_235) {
-      input_color_space.Nominal_Range =
-          D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-    } else if (nominal_range == MFNominalRange_0_255) {
-      input_color_space.Nominal_Range =
-          D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
-    } else {
-      input_color_space.Nominal_Range =
-          D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
-    }
-  } else {
-    input_color_space.Nominal_Range =
-        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
-  }
-  capture->video_context->VideoProcessorSetStreamColorSpace(
-      capture->processor.Get(), 0, &input_color_space);
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE output_color_space{};
   output_color_space.RGB_Range = 0;
   capture->video_context->VideoProcessorSetOutputColorSpace(
@@ -778,8 +781,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     return -1;
   }
 
-  if (!CreateVideoProcessor(&c, handle->negotiated_type.Get(),
-                            error, error_capacity)) {
+  if (!CreateVideoProcessor(&c, error, error_capacity)) {
     uvc_d3d11_close(handle);
     return -1;
   }
@@ -799,6 +801,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     uvc_d3d11_close(handle);
     return -1;
   }
+  SetVideoProcessorInputColorSpace(&c, handle->negotiated_type.Get());
 
   // Probe actual DXGI-backed samples for both native formats before choosing
   // a CPU-backed sample. This is the requested Direct > YUY2 > NV12 priority.
