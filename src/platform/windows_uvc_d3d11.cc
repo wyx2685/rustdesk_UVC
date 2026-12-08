@@ -32,6 +32,34 @@
 
 using Microsoft::WRL::ComPtr;
 
+struct UvcD3D11RuntimeStats {
+  uint64_t read_sample_calls = 0;
+  uint64_t read_sample_total_ms = 0;
+  uint64_t read_sample_max_ms = 0;
+  uint64_t samples_received = 0;
+  uint64_t null_samples = 0;
+  uint64_t stream_ticks = 0;
+  uint64_t no_writable_slot = 0;
+  uint64_t blocked_gpu_slots = 0;
+  uint64_t blocked_ready_slots = 0;
+  uint64_t blocked_handoff_slots = 0;
+  uint64_t blocked_consumer_slots = 0;
+  uint64_t blits_submitted = 0;
+  uint64_t query_pending_polls = 0;
+  uint64_t queries_completed = 0;
+  uint64_t query_latency_total_ms = 0;
+  uint64_t query_latency_max_ms = 0;
+  uint64_t pending_slots_peak = 0;
+  uint64_t outputs_handed_out = 0;
+  uint64_t ready_frames_dropped = 0;
+  uint64_t marks_submitted = 0;
+  uint64_t marks_missed = 0;
+  uint64_t sample_timestamp_delta_count = 0;
+  uint64_t sample_timestamp_delta_total_100ns = 0;
+  uint64_t sample_timestamp_delta_min_100ns = 0;
+  uint64_t sample_timestamp_delta_max_100ns = 0;
+};
+
 extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque);
 
 namespace {
@@ -67,6 +95,7 @@ struct OutputSlot {
   bool handed_out = false;
   uint64_t frame_serial = 0;
   uint64_t last_submitted_serial = 0;
+  ULONGLONG query_started_tick_ms = 0;
 };
 
 struct Capture {
@@ -98,6 +127,8 @@ struct Capture {
   uint64_t submitted_frame_serial = 0;
   size_t last_submitted_output_index = kOutputBufferCount;
   bool output_completion_failed = false;
+  UvcD3D11RuntimeStats stats{};
+  LONGLONG last_sample_timestamp = 0;
   ComPtr<ID3D11Texture2D> staging_texture;
 };
 
@@ -398,10 +429,19 @@ bool ConvertToOutput(Capture *capture, size_t output_index,
     return false;
   }
   capture->context->End(slot.completion_query.Get());
+  slot.query_started_tick_ms = GetTickCount64();
   capture->context->Flush();
   slot.gpu_pending = true;
   slot.ready = false;
   slot.frame_serial = ++capture->next_frame_serial;
+  ++capture->stats.blits_submitted;
+  uint64_t pending_count = 0;
+  for (const auto &pending_slot : capture->output_slots) {
+    if (pending_slot.gpu_pending) ++pending_count;
+  }
+  if (pending_count > capture->stats.pending_slots_peak) {
+    capture->stats.pending_slots_peak = pending_count;
+  }
   capture->next_output_index = (output_index + 1) % kOutputBufferCount;
   return true;
 }
@@ -413,7 +453,10 @@ bool PollOutputSlots(Capture *capture, char *error, uint32_t error_capacity) {
     const HRESULT hr = capture->context->GetData(
         slot.completion_query.Get(), nullptr, 0,
         D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    if (hr == S_FALSE) continue;
+    if (hr == S_FALSE) {
+      ++capture->stats.query_pending_polls;
+      continue;
+    }
     if (FAILED(hr)) {
       capture->output_completion_failed = true;
       SetHrError(error, error_capacity, "GetData(UVC BGRA output completion)", hr);
@@ -421,6 +464,14 @@ bool PollOutputSlots(Capture *capture, char *error, uint32_t error_capacity) {
     }
     slot.gpu_pending = false;
     slot.ready = true;
+    const ULONGLONG now = GetTickCount64();
+    const uint64_t query_latency_ms =
+        now >= slot.query_started_tick_ms ? now - slot.query_started_tick_ms : 0;
+    ++capture->stats.queries_completed;
+    capture->stats.query_latency_total_ms += query_latency_ms;
+    if (query_latency_ms > capture->stats.query_latency_max_ms) {
+      capture->stats.query_latency_max_ms = query_latency_ms;
+    }
     slot.pending_sample.Reset();
     slot.pending_input_view.Reset();
   }
@@ -428,15 +479,30 @@ bool PollOutputSlots(Capture *capture, char *error, uint32_t error_capacity) {
 }
 
 int FindWritableOutputSlot(Capture *capture) {
+  uint64_t blocked_gpu = 0;
+  uint64_t blocked_ready = 0;
+  uint64_t blocked_handoff = 0;
+  uint64_t blocked_consumer = 0;
   for (size_t offset = 0; offset < kOutputBufferCount; ++offset) {
     const size_t index = (capture->next_output_index + offset) % kOutputBufferCount;
     auto &slot = capture->output_slots[index];
     const bool consumer_slack_elapsed = slot.last_submitted_serial == 0 ||
         capture->submitted_frame_serial >= slot.last_submitted_serial + 2;
-    if (slot.gpu_pending || slot.ready || slot.handed_out || !consumer_slack_elapsed) continue;
+    if (slot.gpu_pending || slot.ready || slot.handed_out || !consumer_slack_elapsed) {
+      if (slot.gpu_pending) ++blocked_gpu;
+      if (slot.ready) ++blocked_ready;
+      if (slot.handed_out) ++blocked_handoff;
+      if (!consumer_slack_elapsed) ++blocked_consumer;
+      continue;
+    }
     capture->next_output_index = (index + 1) % kOutputBufferCount;
     return static_cast<int>(index);
   }
+  ++capture->stats.no_writable_slot;
+  capture->stats.blocked_gpu_slots += blocked_gpu;
+  capture->stats.blocked_ready_slots += blocked_ready;
+  capture->stats.blocked_handoff_slots += blocked_handoff;
+  capture->stats.blocked_consumer_slots += blocked_consumer;
   return -1;
 }
 
@@ -452,11 +518,15 @@ bool TakeNewestReadyOutput(Capture *capture, void **out_texture) {
   }
   if (newest_index == kOutputBufferCount) return false;
   for (size_t i = 0; i < kOutputBufferCount; ++i) {
-    if (i != newest_index) capture->output_slots[i].ready = false;
+    if (i != newest_index && capture->output_slots[i].ready) {
+      ++capture->stats.ready_frames_dropped;
+      capture->output_slots[i].ready = false;
+    }
   }
   auto &slot = capture->output_slots[newest_index];
   slot.ready = false;
   slot.handed_out = true;
+  ++capture->stats.outputs_handed_out;
   *out_texture = slot.texture.Get();
   return *out_texture != nullptr;
 }
@@ -469,9 +539,11 @@ void MarkOutputSubmitted(Capture *capture, ID3D11Texture2D *texture) {
       slot.handed_out = false;
       slot.last_submitted_serial = ++capture->submitted_frame_serial;
       capture->last_submitted_output_index = i;
+      ++capture->stats.marks_submitted;
       return;
     }
   }
+  ++capture->stats.marks_missed;
 }
 
 bool TryDirectSample(Capture *capture, IMFSample *sample,
@@ -1219,9 +1291,19 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   DWORD stream_flags = 0;
   LONGLONG timestamp = 0;
   ComPtr<IMFSample> sample;
+  ++c.stats.read_sample_calls;
+  const ULONGLONG read_started_tick_ms = GetTickCount64();
   HRESULT hr = c.reader->ReadSample(
       static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr,
       &stream_flags, &timestamp, &sample);
+  const ULONGLONG read_ended_tick_ms = GetTickCount64();
+  const uint64_t read_elapsed_ms = read_ended_tick_ms >= read_started_tick_ms
+      ? read_ended_tick_ms - read_started_tick_ms : 0;
+  c.stats.read_sample_total_ms += read_elapsed_ms;
+  if (read_elapsed_ms > c.stats.read_sample_max_ms) {
+    c.stats.read_sample_max_ms = read_elapsed_ms;
+  }
+  if (stream_flags & MF_SOURCE_READERF_STREAMTICK) ++c.stats.stream_ticks;
   if (FAILED(hr)) {
     SetHrError(error, error_capacity, "IMFSourceReader::ReadSample", hr);
     return -1;
@@ -1240,7 +1322,24 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
              "UVC native/current media type changed while capture was active; restarting capture is required");
     return -1;
   }
-  if (!sample) return 0;
+  if (!sample) {
+    ++c.stats.null_samples;
+    return 0;
+  }
+  ++c.stats.samples_received;
+  if (c.last_sample_timestamp > 0 && timestamp > c.last_sample_timestamp) {
+    const uint64_t delta = static_cast<uint64_t>(timestamp - c.last_sample_timestamp);
+    ++c.stats.sample_timestamp_delta_count;
+    c.stats.sample_timestamp_delta_total_100ns += delta;
+    if (c.stats.sample_timestamp_delta_min_100ns == 0 ||
+        delta < c.stats.sample_timestamp_delta_min_100ns) {
+      c.stats.sample_timestamp_delta_min_100ns = delta;
+    }
+    if (delta > c.stats.sample_timestamp_delta_max_100ns) {
+      c.stats.sample_timestamp_delta_max_100ns = delta;
+    }
+  }
+  if (timestamp > 0) c.last_sample_timestamp = timestamp;
 
   const int output_index = FindWritableOutputSlot(&c);
   if (output_index < 0) return 0;
@@ -1324,6 +1423,18 @@ extern "C" __declspec(dllexport) void uvc_d3d11_mark_submitted(
   auto *handle = static_cast<UvcD3D11CaptureHandle *>(opaque);
   MarkOutputSubmitted(&handle->capture,
                       static_cast<ID3D11Texture2D *>(texture));
+}
+
+extern "C" __declspec(dllexport) void uvc_d3d11_get_stats(
+    void *opaque, UvcD3D11RuntimeStats *out_stats) {
+  if (!out_stats) return;
+  if (!opaque) {
+    *out_stats = {};
+    return;
+  }
+  auto *handle = static_cast<UvcD3D11CaptureHandle *>(opaque);
+  *out_stats = handle->capture.stats;
+  handle->capture.stats = {};
 }
 
 extern "C" __declspec(dllexport) int32_t uvc_d3d11_get_mode(void *opaque) {
