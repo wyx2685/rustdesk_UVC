@@ -128,6 +128,7 @@ struct Capture {
   ComPtr<ID3D11VideoProcessor> processor;
   std::array<OutputSlot, kOutputBufferCount> output_slots;
   size_t next_output_index = 0;
+  size_t last_output_index = kOutputBufferCount;
   uint64_t next_frame_serial = 0;
   bool output_completion_failed = false;
   UvcD3D11RuntimeStats stats{};
@@ -520,6 +521,7 @@ bool TakeNewestReadyOutput(Capture *capture, void **out_texture) {
   }
   auto &slot = capture->output_slots[newest_index];
   slot.ready = false;
+  capture->last_output_index = newest_index;
   ++capture->stats.outputs_handed_out;
   *out_texture = slot.texture.Get();
   return *out_texture != nullptr;
@@ -1352,12 +1354,12 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_readback(
     return -1;
   }
 
-  if (c.last_submitted_output_index >= kOutputBufferCount) {
+  if (c.last_output_index >= kOutputBufferCount) {
     SetError(error, error_capacity, "No submitted UVC BGRA output is available for readback");
     return -1;
   }
   ID3D11Texture2D *output_texture =
-      c.output_slots[c.last_submitted_output_index].texture.Get();
+      c.output_slots[c.last_output_index].texture.Get();
   if (!output_texture) {
     SetError(error, error_capacity, "UVC BGRA output texture is unavailable");
     return -1;
