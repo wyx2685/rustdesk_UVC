@@ -20,3 +20,4 @@ build-request: 2026-12-08-uvc-batch-audit-cpu-upload-validation-color-space
 build-request: 2026-12-08-uvc-audit-batch-reusable-readback-null-lock
 build-request: 2026-12-08-uvc-audit-batch-final-lazy-readback
 build-request: 2026-12-08-uvc-output-completion-fence-and-win32-build-fix
+build-request: 2026-12-08-uvc-three-slot-output-ring
