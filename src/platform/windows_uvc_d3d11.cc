@@ -42,8 +42,6 @@ struct UvcD3D11RuntimeStats {
   uint64_t no_writable_slot = 0;
   uint64_t blocked_gpu_slots = 0;
   uint64_t blocked_ready_slots = 0;
-  uint64_t blocked_handoff_slots = 0;
-  uint64_t blocked_consumer_slots = 0;
   uint64_t blits_submitted = 0;
   uint64_t query_pending_polls = 0;
   uint64_t queries_completed = 0;
@@ -52,8 +50,6 @@ struct UvcD3D11RuntimeStats {
   uint64_t pending_slots_peak = 0;
   uint64_t outputs_handed_out = 0;
   uint64_t ready_frames_dropped = 0;
-  uint64_t marks_submitted = 0;
-  uint64_t marks_missed = 0;
   uint64_t sample_timestamp_delta_count = 0;
   uint64_t sample_timestamp_delta_total_100ns = 0;
   uint64_t sample_timestamp_delta_min_100ns = 0;
@@ -64,9 +60,16 @@ extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque);
 
 namespace {
 // The 1080p60 probe measured up to 63 ms from VideoProcessorBlt submission
-// until its completion query was observed. Keep enough producer slots for that
-// latency plus one capture-read scheduling interval, while reserving two slots
-// for the existing Flutter consumer-reuse safety window (7 = 4 + 1 + 2).
+// until its completion query was observed. Keep seven producer slots for that
+// latency plus capture-read scheduling margin.
+//
+// Do not add a post-submit frame-count delay before reusing a completed output
+// slot. The UVC capture thread calls Flutter's SetTexture synchronously; the
+// renderer enqueues CopyResource on this same D3D11 immediate context and
+// flushes before returning. The next VideoProcessorBlt is issued only after
+// that copy has been queued, so immediate-context command ordering protects
+// the source texture. This relies on the single-threaded handoff below; moving
+// either operation to another context/thread requires an explicit fence.
 constexpr size_t kOutputBufferCount = 7;
 
 enum CaptureMode : int32_t {
@@ -96,9 +99,7 @@ struct OutputSlot {
   ComPtr<ID3D11VideoProcessorInputView> pending_input_view;
   bool gpu_pending = false;
   bool ready = false;
-  bool handed_out = false;
   uint64_t frame_serial = 0;
-  uint64_t last_submitted_serial = 0;
   ULONGLONG query_started_tick_ms = 0;
 };
 
@@ -128,8 +129,6 @@ struct Capture {
   std::array<OutputSlot, kOutputBufferCount> output_slots;
   size_t next_output_index = 0;
   uint64_t next_frame_serial = 0;
-  uint64_t submitted_frame_serial = 0;
-  size_t last_submitted_output_index = kOutputBufferCount;
   bool output_completion_failed = false;
   UvcD3D11RuntimeStats stats{};
   LONGLONG last_sample_timestamp = 0;
@@ -415,7 +414,7 @@ bool ConvertToOutput(Capture *capture, size_t output_index,
     return false;
   }
   auto &slot = capture->output_slots[output_index];
-  if (slot.gpu_pending || slot.ready || slot.handed_out) {
+  if (slot.gpu_pending || slot.ready) {
     SetError(error, error_capacity, "UVC BGRA output slot is still in use");
     return false;
   }
@@ -485,18 +484,12 @@ bool PollOutputSlots(Capture *capture, char *error, uint32_t error_capacity) {
 int FindWritableOutputSlot(Capture *capture) {
   uint64_t blocked_gpu = 0;
   uint64_t blocked_ready = 0;
-  uint64_t blocked_handoff = 0;
-  uint64_t blocked_consumer = 0;
   for (size_t offset = 0; offset < kOutputBufferCount; ++offset) {
     const size_t index = (capture->next_output_index + offset) % kOutputBufferCount;
     auto &slot = capture->output_slots[index];
-    const bool consumer_slack_elapsed = slot.last_submitted_serial == 0 ||
-        capture->submitted_frame_serial >= slot.last_submitted_serial + 2;
-    if (slot.gpu_pending || slot.ready || slot.handed_out || !consumer_slack_elapsed) {
+    if (slot.gpu_pending || slot.ready) {
       if (slot.gpu_pending) ++blocked_gpu;
       if (slot.ready) ++blocked_ready;
-      if (slot.handed_out) ++blocked_handoff;
-      if (!consumer_slack_elapsed) ++blocked_consumer;
       continue;
     }
     capture->next_output_index = (index + 1) % kOutputBufferCount;
@@ -505,8 +498,6 @@ int FindWritableOutputSlot(Capture *capture) {
   ++capture->stats.no_writable_slot;
   capture->stats.blocked_gpu_slots += blocked_gpu;
   capture->stats.blocked_ready_slots += blocked_ready;
-  capture->stats.blocked_handoff_slots += blocked_handoff;
-  capture->stats.blocked_consumer_slots += blocked_consumer;
   return -1;
 }
 
@@ -529,25 +520,9 @@ bool TakeNewestReadyOutput(Capture *capture, void **out_texture) {
   }
   auto &slot = capture->output_slots[newest_index];
   slot.ready = false;
-  slot.handed_out = true;
   ++capture->stats.outputs_handed_out;
   *out_texture = slot.texture.Get();
   return *out_texture != nullptr;
-}
-
-void MarkOutputSubmitted(Capture *capture, ID3D11Texture2D *texture) {
-  if (!capture || !texture) return;
-  for (size_t i = 0; i < kOutputBufferCount; ++i) {
-    auto &slot = capture->output_slots[i];
-    if (slot.texture.Get() == texture && slot.handed_out) {
-      slot.handed_out = false;
-      slot.last_submitted_serial = ++capture->submitted_frame_serial;
-      capture->last_submitted_output_index = i;
-      ++capture->stats.marks_submitted;
-      return;
-    }
-  }
-  ++capture->stats.marks_missed;
 }
 
 bool TryDirectSample(Capture *capture, IMFSample *sample,
@@ -1419,14 +1394,6 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_readback(
   }
   c.context->Unmap(c.staging_texture.Get(), 0);
   return 0;
-}
-
-extern "C" __declspec(dllexport) void uvc_d3d11_mark_submitted(
-    void *opaque, void *texture) {
-  if (!opaque || !texture) return;
-  auto *handle = static_cast<UvcD3D11CaptureHandle *>(opaque);
-  MarkOutputSubmitted(&handle->capture,
-                      static_cast<ID3D11Texture2D *>(texture));
 }
 
 extern "C" __declspec(dllexport) void uvc_d3d11_get_stats(
