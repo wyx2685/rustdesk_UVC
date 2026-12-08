@@ -2319,6 +2319,13 @@ fn local_uvc_start_d3d11_inner(
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(Err("UVC D3D11 capture stopped before the first frame".to_owned()));
             }
+            local_recorder.take();
+            thread_recording_requested.store(false, Ordering::Relaxed);
+            if let Some(sid) = recorder_session.take() {
+                if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                    session.ui_handler.update_record_status(false);
+                }
+            }
             unsafe { uvc_d3d11_close(handle as *mut c_void) };
         })
         .map_err(|e| anyhow!("Failed to start UVC D3D11 capture thread: {e}"))?;
