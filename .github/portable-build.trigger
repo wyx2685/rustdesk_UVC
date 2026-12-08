@@ -8,3 +8,4 @@ build-request: 2026-12-08-final-uvc-static-review-pass
 build-request: 2026-12-08-interlace-metadata-fix
 build-request: 2026-12-08-uvc-subtype-match-diagnostics
 build-request: 2026-12-08-runtime-format-state-diagnostics
+build-request: 2026-12-08-uvc-com-reference-probe-trace
