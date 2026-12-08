@@ -13,3 +13,4 @@ build-request: 2026-12-08-uvc-full-diagnostic-buffer
 build-request: 2026-12-08-uvc-diagnostic-capacity
 build-request: 2026-12-08-uvc-full-static-review-color-state-fix
 build-request: 2026-12-08-uvc-review-lazy-cpu-texture
+build-request: 2026-12-08-uvc-preserve-mf-candidates-and-verify-current-type
