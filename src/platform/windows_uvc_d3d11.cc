@@ -789,7 +789,10 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   }
 
 
-  if (!handle->yuy2_type && !handle->nv12_type) {
+  const bool native_yuy2_found = handle->yuy2_type.Get() != nullptr;
+  const bool native_nv12_found = handle->nv12_type.Get() != nullptr;
+
+  if (!native_yuy2_found && !native_nv12_found) {
     char message[1400] = {};
     _snprintf_s(message, sizeof(message), _TRUNCATE,
                 "No native YUY2/NV12 mode matches %ux%u@%u; scanned=%u size_rate_matches=%u interlace_rejected=%u YUY2_FOURCC=%u NV12_FOURCC=%u YUY2_GUID_mismatch=%u NV12_GUID_mismatch=%u first_match=%s modes=%s",
@@ -865,20 +868,32 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   }
 
   if (!handle->first_frame_ready) {
-    if (handle->yuy2_type && c.supports_yuy2) {
+    const bool camera_yuy2_now = handle->yuy2_type.Get() != nullptr;
+    const bool camera_nv12_now = handle->nv12_type.Get() != nullptr;
+    const bool common_yuy2 = camera_yuy2_now && c.supports_yuy2;
+    const bool common_nv12 = camera_nv12_now && c.supports_nv12;
+
+    if (common_yuy2) {
       c.input_format = DXGI_FORMAT_YUY2;
       handle->negotiated_type = handle->yuy2_type;
-    } else if (handle->nv12_type && c.supports_nv12) {
+    } else if (common_nv12) {
       c.input_format = DXGI_FORMAT_NV12;
       handle->negotiated_type = handle->nv12_type;
     } else {
-      char message[1400] = {};
+      char message[1800] = {};
       _snprintf_s(message, sizeof(message), _TRUNCATE,
                   "No common camera/GPU input format for %ux%u@%u: "
-                  "D3D11 YUY2=%s NV12=%s; native modes: %s",
+                  "camera_candidates_at_enum[YUY2=%u,NV12=%u] "
+                  "camera_candidates_at_fallback[YUY2=%u,NV12=%u] "
+                  "D3D11[YUY2=%u,NV12=%u] first_frame_ready=%u "
+                  "input_format=%u negotiated_type=%p; native modes: %s",
                   width, height, fps,
-                  c.supports_yuy2 ? "supported" : "unsupported",
-                  c.supports_nv12 ? "supported" : "unsupported",
+                  native_yuy2_found ? 1 : 0, native_nv12_found ? 1 : 0,
+                  camera_yuy2_now ? 1 : 0, camera_nv12_now ? 1 : 0,
+                  c.supports_yuy2 ? 1 : 0, c.supports_nv12 ? 1 : 0,
+                  handle->first_frame_ready ? 1 : 0,
+                  static_cast<unsigned>(c.input_format),
+                  handle->negotiated_type.Get(),
                   native_mode_summary.empty() ? "(none)" : native_mode_summary.c_str());
       SetError(error, error_capacity, message);
       uvc_d3d11_close(handle);
