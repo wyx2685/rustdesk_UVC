@@ -320,41 +320,50 @@ bool ConvertToOutput(Capture *capture,
 bool TryDirectSample(Capture *capture, IMFSample *sample,
                      char *error, uint32_t error_capacity) {
   if (!sample) return false;
-  ComPtr<IMFMediaBuffer> buffer;
-  if (FAILED(sample->GetBufferByIndex(0, &buffer))) return false;
-  ComPtr<IMFDXGIBuffer> dxgi_buffer;
-  if (FAILED(buffer.As(&dxgi_buffer))) return false;
 
-  ComPtr<ID3D11Texture2D> texture;
-  UINT subresource = 0;
-  if (FAILED(dxgi_buffer->GetResource(IID_PPV_ARGS(&texture))) ||
-      FAILED(dxgi_buffer->GetSubresourceIndex(&subresource))) {
-    return false;
-  }
-  ComPtr<ID3D11Device> sample_device;
-  texture->GetDevice(&sample_device);
-  if (sample_device.Get() != capture->device.Get()) return false;
+  DWORD buffer_count = 0;
+  if (FAILED(sample->GetBufferCount(&buffer_count))) return false;
+  for (DWORD buffer_index = 0; buffer_index < buffer_count; ++buffer_index) {
+    ComPtr<IMFMediaBuffer> buffer;
+    if (FAILED(sample->GetBufferByIndex(buffer_index, &buffer))) continue;
+    ComPtr<IMFDXGIBuffer> dxgi_buffer;
+    if (FAILED(buffer.As(&dxgi_buffer))) continue;
 
-  D3D11_TEXTURE2D_DESC desc{};
-  texture->GetDesc(&desc);
-  if (desc.Format == DXGI_FORMAT_YUY2 && capture->supports_yuy2) {
-    capture->input_format = DXGI_FORMAT_YUY2;
-  } else if (desc.Format == DXGI_FORMAT_NV12 && capture->supports_nv12) {
-    capture->input_format = DXGI_FORMAT_NV12;
-  } else {
-    return false;
-  }
+    ComPtr<ID3D11Texture2D> texture;
+    UINT subresource = 0;
+    if (FAILED(dxgi_buffer->GetResource(IID_PPV_ARGS(&texture))) ||
+        FAILED(dxgi_buffer->GetSubresourceIndex(&subresource))) {
+      continue;
+    }
+    ComPtr<ID3D11Device> sample_device;
+    texture->GetDevice(&sample_device);
+    if (sample_device.Get() != capture->device.Get()) continue;
 
-  ComPtr<ID3D11VideoProcessorInputView> input_view;
-  if (!CreateInputView(capture, texture.Get(), subresource,
-                       &input_view, error, error_capacity)) {
-    return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    if (desc.Width != capture->width || desc.Height != capture->height) {
+      continue;
+    }
+    if (desc.Format == DXGI_FORMAT_YUY2 && capture->supports_yuy2) {
+      capture->input_format = DXGI_FORMAT_YUY2;
+    } else if (desc.Format == DXGI_FORMAT_NV12 && capture->supports_nv12) {
+      capture->input_format = DXGI_FORMAT_NV12;
+    } else {
+      continue;
+    }
+
+    ComPtr<ID3D11VideoProcessorInputView> input_view;
+    if (!CreateInputView(capture, texture.Get(), subresource,
+                         &input_view, error, error_capacity)) {
+      continue;
+    }
+    if (!ConvertToOutput(capture, input_view.Get(), error, error_capacity)) {
+      continue;
+    }
+    capture->mode = kModeDirect;
+    return true;
   }
-  if (!ConvertToOutput(capture, input_view.Get(), error, error_capacity)) {
-    return false;
-  }
-  capture->mode = kModeDirect;
-  return true;
+  return false;
 }
 
 bool UploadCpuSample(Capture *capture, IMFSample *sample,
