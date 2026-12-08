@@ -526,7 +526,6 @@ bool TryDirectSample(Capture *capture, IMFSample *sample,
       continue;
     }
     capture->mode = kModeDirect;
-    return true;    capture->mode = kModeDirect;
     return true;
   }
   return false;
