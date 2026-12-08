@@ -58,11 +58,30 @@ lazy_static::lazy_static! {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct LocalUvcCapture {
     stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     owner: Option<SessionID>,
     screenshot_request: Arc<std::sync::Mutex<Option<SessionID>>>,
     recording_requested: Arc<AtomicBool>,
     recording_context: Arc<std::sync::Mutex<Option<(SessionID, String)>>>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct LocalUvcThreadRunningGuard(Arc<AtomicBool>);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl LocalUvcThreadRunningGuard {
+    fn new(running: Arc<AtomicBool>) -> Self {
+        running.store(true, Ordering::Release);
+        Self(running)
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl Drop for LocalUvcThreadRunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2099,6 +2118,8 @@ fn local_uvc_start_d3d11_inner(
         .map_err(|_| anyhow!("Invalid UVC pixel format"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
+    let running = Arc::new(AtomicBool::new(false));
+    let thread_running = running.clone();
     let screenshot_request = Arc::new(std::sync::Mutex::new(None::<SessionID>));
     let thread_screenshot_request = screenshot_request.clone();
     let recording_requested = Arc::new(AtomicBool::new(false));
@@ -2111,6 +2132,7 @@ fn local_uvc_start_d3d11_inner(
     let thread = std::thread::Builder::new()
         .name("local-uvc-d3d11-capture".to_owned())
         .spawn(move || {
+            let _running_guard = LocalUvcThreadRunningGuard::new(thread_running);
             let mut error = [0i8; 1024];
             let mut raw_handle: *mut c_void = std::ptr::null_mut();
             let open_result = unsafe {
@@ -2355,6 +2377,7 @@ fn local_uvc_start_d3d11_inner(
         Ok(Ok(())) => {
             *capture_slot = Some(LocalUvcCapture {
                 stop,
+                running,
                 thread: Some(thread),
                 owner,
                 screenshot_request,
@@ -2424,6 +2447,8 @@ fn local_uvc_start_inner(
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
+        let running = Arc::new(AtomicBool::new(false));
+        let thread_running = running.clone();
         let screenshot_request =
             Arc::new(std::sync::Mutex::new(None::<SessionID>));
         let thread_screenshot_request = screenshot_request.clone();
@@ -2436,6 +2461,7 @@ fn local_uvc_start_inner(
         let thread = std::thread::Builder::new()
             .name("local-uvc-capture".to_owned())
             .spawn(move || {
+                let _running_guard = LocalUvcThreadRunningGuard::new(thread_running);
                 let capturer = match requested_format {
                     Some((width, height, fps, pixel_format)) => {
                         scrap::camera::Cameras::get_capturer_with_format(
@@ -2611,6 +2637,7 @@ fn local_uvc_start_inner(
             Ok(Ok(())) => {
                 *capture_slot = Some(LocalUvcCapture {
                     stop,
+                    running,
                     thread: Some(thread),
                     owner,
                     screenshot_request,
@@ -2659,6 +2686,23 @@ pub fn local_uvc_start_with_format(
         Some((width, height, fps, pixel_format)),
         Some(owner),
     )
+}
+
+/// Return whether the capture worker for the requesting UI session is still alive.
+pub fn local_uvc_is_running(id: &SessionID) -> bool {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let capture_guard = LOCAL_UVC_CAPTURE.lock().unwrap();
+        capture_guard.as_ref().is_some_and(|capture| {
+            capture.owner.as_ref() == Some(id)
+                && capture.running.load(Ordering::Acquire)
+        })
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = id;
+        false
+    }
 }
 
 /// Return the number of local UVC frames submitted since capture started.
