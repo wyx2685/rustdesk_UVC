@@ -340,7 +340,7 @@ pub type FlutterGpuTextureRendererPluginCApiGetAdapterLuid = unsafe extern "C" f
 #[cfg(all(target_os = "windows", feature = "vram"))]
 extern "C" {
     fn uvc_d3d11_open(
-        camera_index: u32,
+        camera_symbolic_link: *const c_char,
         width: u32,
         height: u32,
         fps: u32,
@@ -2057,6 +2057,13 @@ fn local_uvc_start_d3d11_inner(
     if gpu_output_ptr == 0 {
         bail!("Invalid UVC GPU texture output pointer");
     }
+    let camera_symbolic_link = scrap::camera::Cameras::get_camera_ids()?
+        .get(index)
+        .cloned()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow!("Could not resolve the selected UVC device symbolic link"))?;
+    let camera_symbolic_link = CString::new(camera_symbolic_link)
+        .map_err(|_| anyhow!("Selected UVC device symbolic link contains an embedded NUL"))?;
     log::info!(
         "[UVC-GPU] D3D11 startup requested: device_index={}, {}x{}@{}, preferred_format={}",
         index, width, height, fps, preferred_format
@@ -2108,7 +2115,7 @@ fn local_uvc_start_d3d11_inner(
             let mut raw_handle: *mut c_void = std::ptr::null_mut();
             let open_result = unsafe {
                 uvc_d3d11_open(
-                    index as u32,
+                    camera_symbolic_link.as_ptr(),
                     width,
                     height,
                     fps,
