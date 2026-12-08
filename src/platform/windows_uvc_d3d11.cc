@@ -533,7 +533,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   }
 
   ComPtr<IMFAttributes> reader_attributes;
-  hr = MFCreateAttributes(&reader_attributes, 4);
+  hr = MFCreateAttributes(&reader_attributes, 3);
   if (SUCCEEDED(hr)) {
     hr = reader_attributes->SetUnknown(
         MF_SOURCE_READER_D3D_MANAGER, c.device_manager.Get());
@@ -548,10 +548,46 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     hr = MFCreateSourceReaderFromMediaSource(
         c.media_source.Get(), reader_attributes.Get(), &c.reader);
   }
+
+  // Some UVC camera media sources reject MF_SOURCE_READER_D3D_MANAGER
+  // with E_INVALIDARG even though the camera can still provide native
+  // YUY2/NV12 samples. Keep the D3D11 device/video-processor path alive and
+  // retry without the manager: samples are then uploaded to D3D11 textures.
+  // This preserves GPU conversion/display and avoids abandoning the whole
+  // backend for the legacy CPU RGBA pipeline.
   if (FAILED(hr)) {
-    SetHrError(error, error_capacity, "Create D3D11 Media Foundation SourceReader", hr);
-    uvc_d3d11_close(handle);
-    return -1;
+    const HRESULT d3d_reader_error = hr;
+    SetHrError(error, error_capacity,
+               "Create D3D11 Media Foundation SourceReader (DXGI manager)", hr);
+    c.reader.Reset();
+
+    ComPtr<IMFAttributes> fallback_attributes;
+    hr = MFCreateAttributes(&fallback_attributes, 2);
+    if (SUCCEEDED(hr)) {
+      hr = fallback_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, TRUE);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = fallback_attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = MFCreateSourceReaderFromMediaSource(
+          c.media_source.Get(), fallback_attributes.Get(), &c.reader);
+    }
+    if (FAILED(hr)) {
+      char fallback_error[512] = {};
+      SetHrError(fallback_error, sizeof(fallback_error),
+                 "Create Media Foundation SourceReader without DXGI manager", hr);
+      char combined[1024] = {};
+      _snprintf_s(combined, sizeof(combined), _TRUNCATE,
+                  "D3D11 SourceReader attempt failed (0x%08X); CPU-sample SourceReader retry failed: %s",
+                  static_cast<unsigned int>(d3d_reader_error), fallback_error);
+      SetError(error, error_capacity, combined);
+      uvc_d3d11_close(handle);
+      return -1;
+    }
+    // The fallback reader cannot guarantee IMFDXGIBuffer samples. The
+    // runtime still attempts direct-surface detection, then uses GPU upload
+    // for ordinary YUY2/NV12 CPU samples.
   }
 
   struct Candidate { const GUID *subtype; DXGI_FORMAT format; const char *name; };
