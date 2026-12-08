@@ -726,21 +726,29 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       continue;
     }
 
-    char mode_line[192] = {};
+    UINT32 interlace_mode = MFVideoInterlace_Unknown;
+    const HRESULT interlace_hr =
+        native_type->GetUINT32(MF_MT_INTERLACE_MODE, &interlace_mode);
+
+    char mode_line[224] = {};
     _snprintf_s(mode_line, sizeof(mode_line), _TRUNCATE,
-                "#%u subtype=%08X %ux%u %u/%u",
+                "#%u subtype=%08X %ux%u %u/%u interlace=%s%u",
                 type_index, subtype.Data1, native_width, native_height,
-                rate_num, rate_den);
+                rate_num, rate_den,
+                SUCCEEDED(interlace_hr) ? "" : "missing/",
+                SUCCEEDED(interlace_hr) ? interlace_mode : 0);
     if (native_mode_summary.size() < 1000) {
       if (!native_mode_summary.empty()) native_mode_summary += "; ";
       native_mode_summary += mode_line;
     }
 
-    UINT32 interlace_mode = MFVideoInterlace_Unknown;
-    const HRESULT interlace_hr =
-        native_type->GetUINT32(MF_MT_INTERLACE_MODE, &interlace_mode);
+    // Some UVC devices omit MF_MT_INTERLACE_MODE for progressive
+    // native modes. Treat a missing/Unknown value as unspecified, not as
+    // proof that the mode is interlaced. Reject only explicitly identified
+    // non-progressive modes.
     if (SUCCEEDED(interlace_hr) &&
-        interlace_mode != MFVideoInterlace_Progressive) {
+        interlace_mode != MFVideoInterlace_Progressive &&
+        interlace_mode != MFVideoInterlace_Unknown) {
       continue;
     }
 
