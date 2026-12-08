@@ -392,14 +392,22 @@ bool WaitForDirectSampleSlot(Capture *capture, char *error,
     return false;
   }
   while (capture->pending_direct_samples.size() >= kMaxPendingDirectSamples) {
+    const ULONGLONG deadline = GetTickCount64() + 2000;
     capture->context->Flush();
     const auto &pending = capture->pending_direct_samples.front();
-    const HRESULT hr = capture->context->GetData(
+    HRESULT hr = capture->context->GetData(
         pending.completion_query.Get(), nullptr, 0,
         D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    if (hr == S_FALSE) {
+    while (hr == S_FALSE && GetTickCount64() < deadline) {
       Sleep(1);
-      continue;
+      hr = capture->context->GetData(
+          pending.completion_query.Get(), nullptr, 0,
+          D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    }
+    if (hr == S_FALSE) {
+      SetError(error, error_capacity,
+               "Timed out waiting for direct UVC sample GPU completion");
+      return false;
     }
     if (FAILED(hr)) {
       SetHrError(error, error_capacity,
