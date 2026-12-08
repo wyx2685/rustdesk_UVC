@@ -2377,8 +2377,8 @@ pub fn local_uvc_list() -> String {
     super::flutter::local_uvc_list()
 }
 
-pub fn local_uvc_formats(index: usize) -> String {
-    super::flutter::local_uvc_formats(index)
+pub fn local_uvc_formats(index: usize, stable_id: String) -> String {
+    super::flutter::local_uvc_formats(index, stable_id)
 }
 
 
