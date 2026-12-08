@@ -847,7 +847,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
                 "%s[Y=%p,N=%p,neg=%p];",
                 stage, handle->yuy2_type.Get(), handle->nv12_type.Get(),
                 handle->negotiated_type.Get());
-    if (probe_state_trace[0] != '\\0') {
+    if (probe_state_trace[0] != '\0') {
       strcat_s(probe_state_trace, sizeof(probe_state_trace), " ");
     }
     strcat_s(probe_state_trace, sizeof(probe_state_trace), item);
