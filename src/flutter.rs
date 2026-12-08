@@ -2275,21 +2275,22 @@ fn local_uvc_start_d3d11_inner(
                             recorder_session = None;
                         }
 
-                        if let Some(recorder) = local_recorder.as_mut() {
+                        let recording_error = local_recorder.as_mut().and_then(|recorder| {
                             let frame = scrap::PixelBuffer::new(
                                 &bgra,
                                 scrap::Pixfmt::RGBA,
                                 width as usize,
                                 height as usize,
                             );
-                            if let Err(e) = recorder.write_frame(&frame) {
-                                log::error!("Local UVC D3D11 recording stopped: {e}");
-                                local_recorder.take();
-                                thread_recording_requested.store(false, Ordering::Relaxed);
-                                if let Some(sid) = recorder_session.take() {
-                                    if let Some(session) = sessions::get_session_by_session_id(&sid) {
-                                        session.ui_handler.update_record_status(false);
-                                    }
+                            recorder.write_frame(&frame).err()
+                        });
+                        if let Some(e) = recording_error {
+                            log::error!("Local UVC D3D11 recording stopped: {e}");
+                            local_recorder.take();
+                            thread_recording_requested.store(false, Ordering::Relaxed);
+                            if let Some(sid) = recorder_session.take() {
+                                if let Some(session) = sessions::get_session_by_session_id(&sid) {
+                                    session.ui_handler.update_record_status(false);
                                 }
                             }
                         }
