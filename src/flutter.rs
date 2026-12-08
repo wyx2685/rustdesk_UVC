@@ -357,6 +357,37 @@ pub type FlutterGpuTextureRendererPluginCApiSetTexture =
 pub type FlutterGpuTextureRendererPluginCApiGetAdapterLuid = unsafe extern "C" fn() -> i64;
 
 #[cfg(all(target_os = "windows", feature = "vram"))]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct UvcD3D11RuntimeStats {
+    read_sample_calls: u64,
+    read_sample_total_ms: u64,
+    read_sample_max_ms: u64,
+    samples_received: u64,
+    null_samples: u64,
+    stream_ticks: u64,
+    no_writable_slot: u64,
+    blocked_gpu_slots: u64,
+    blocked_ready_slots: u64,
+    blocked_handoff_slots: u64,
+    blocked_consumer_slots: u64,
+    blits_submitted: u64,
+    query_pending_polls: u64,
+    queries_completed: u64,
+    query_latency_total_ms: u64,
+    query_latency_max_ms: u64,
+    pending_slots_peak: u64,
+    outputs_handed_out: u64,
+    ready_frames_dropped: u64,
+    marks_submitted: u64,
+    marks_missed: u64,
+    sample_timestamp_delta_count: u64,
+    sample_timestamp_delta_total_100ns: u64,
+    sample_timestamp_delta_min_100ns: u64,
+    sample_timestamp_delta_max_100ns: u64,
+}
+
+#[cfg(all(target_os = "windows", feature = "vram"))]
 extern "C" {
     fn uvc_d3d11_open(
         camera_symbolic_link: *const c_char,
@@ -376,6 +407,7 @@ extern "C" {
         error_capacity: u32,
     ) -> i32;
     fn uvc_d3d11_mark_submitted(handle: *mut c_void, texture: *mut c_void);
+    fn uvc_d3d11_get_stats(handle: *mut c_void, out_stats: *mut UvcD3D11RuntimeStats);
     fn uvc_d3d11_readback(
         handle: *mut c_void,
         destination: *mut u8,
@@ -2211,6 +2243,46 @@ fn local_uvc_start_d3d11_inner(
                             stats_read_max.as_secs_f64() * 1000.0,
                             stats_set_total.as_secs_f64() * 1000.0 / stats_set_calls.max(1) as f64,
                             stats_set_max.as_secs_f64() * 1000.0,
+                        );
+                        let mut native = UvcD3D11RuntimeStats::default();
+                        unsafe {
+                            uvc_d3d11_get_stats(handle as *mut c_void, &mut native);
+                        }
+                        let query_avg_ms = native.query_latency_total_ms as f64
+                            / native.queries_completed.max(1) as f64;
+                        let sample_dt_avg_ms = native.sample_timestamp_delta_total_100ns as f64
+                            / native.sample_timestamp_delta_count.max(1) as f64
+                            / 10_000.0;
+                        let sample_dt_min_ms = native.sample_timestamp_delta_min_100ns as f64
+                            / 10_000.0;
+                        let sample_dt_max_ms = native.sample_timestamp_delta_max_100ns as f64
+                            / 10_000.0;
+                        log::info!(
+                            "[UVC-GPU] Native: read_sample_calls={}, read_sample_avg_ms={:.2}, read_sample_max_ms={}, samples={}, null_samples={}, stream_ticks={}, no_slot={}, blocked_gpu_slots={}, blocked_ready_slots={}, blocked_handoff_slots={}, blocked_consumer_slots={}, blits={}, query_pending_polls={}, query_completed={}, query_avg_ms={:.2}, query_max_ms={}, pending_peak={}, handed_out={}, ready_dropped={}, marks_submitted={}, marks_missed={}, sample_dt_avg_ms={:.2}, sample_dt_min_ms={:.2}, sample_dt_max_ms={:.2}",
+                            native.read_sample_calls,
+                            native.read_sample_total_ms as f64 / native.read_sample_calls.max(1) as f64,
+                            native.read_sample_max_ms,
+                            native.samples_received,
+                            native.null_samples,
+                            native.stream_ticks,
+                            native.no_writable_slot,
+                            native.blocked_gpu_slots,
+                            native.blocked_ready_slots,
+                            native.blocked_handoff_slots,
+                            native.blocked_consumer_slots,
+                            native.blits_submitted,
+                            native.query_pending_polls,
+                            native.queries_completed,
+                            query_avg_ms,
+                            native.query_latency_max_ms,
+                            native.pending_slots_peak,
+                            native.outputs_handed_out,
+                            native.ready_frames_dropped,
+                            native.marks_submitted,
+                            native.marks_missed,
+                            sample_dt_avg_ms,
+                            sample_dt_min_ms,
+                            sample_dt_max_ms,
                         );
                         stats_window_start = std::time::Instant::now();
                         stats_frames = 0;
