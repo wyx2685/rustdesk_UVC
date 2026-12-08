@@ -53,7 +53,8 @@ A Windows-only native backend owns:
 - D3D11 direct-surface sample detection.
 - CPU sample fallback for YUY2/NV12.
 - D3D11 input textures and video-processor conversion to BGRA8.
-- A three-texture BGRA output ring. The capture thread waits for the producer-side event query before handoff, and a source texture is not reused for the next two frames. This bounds producer reuse pressure without adding CPU frame copies; it is not a substitute for a consumer-completion fence.
+- A three-slot BGRA output ring with one producer-completion event query per slot. The capture thread polls queries without waiting per frame and hands Flutter only completed textures. A submitted source texture is not reused until two later Flutter texture submissions have occurred. This bounds producer reuse pressure without CPU frame copies; it is not a substitute for a consumer-completion fence.
+- CPU-backed YUY2/NV12 samples use one upload input texture per output slot, so asynchronous VideoProcessorBlt work never reads from an input texture being overwritten by the next frame.
 - Latest-frame semantics; no unbounded frame queue.
 
 ### Flutter output
@@ -73,7 +74,8 @@ Normal preview must not read GPU frames back to CPU. Screenshot and recording ar
 
 - One capture thread owns the MF Source Reader and its sample lifetime.
 - One D3D11 immediate context is used from that owner thread, or all access is serialized explicitly.
-- Before returning a frame to Rust, the capture thread ends and waits for a D3D11 event query after `VideoProcessorBlt`. This guarantees that the capture device has finished writing the BGRA source texture before the handoff begins.
+- After `VideoProcessorBlt`, the capture thread ends a per-slot D3D11 event query and flushes the command stream, but does not block waiting for completion. It polls pending slots on subsequent reads and returns only a texture whose query has completed. If all slots are busy, it drops the incoming sample rather than blocking or building an unbounded queue.
+- Direct DXGI samples and their input views remain owned by the output slot until that slot's query completes. CPU-upload input textures are also slot-local and are not overwritten while their query is pending.
 - The current `SetTexture` FFI binding returns no completion token. Do not assume that its return means a separate renderer device has finished reading the shared source texture. `SetMultithreadProtected` only protects this capture device's immediate context; it is not a cross-device synchronization primitive. The consumer-read/source-reuse contract remains an explicit integration risk until it can be established without changing the independent texture plugin.
 - Recreate input/output textures when width, height, or subtype changes.
 - Handle device removal, camera unplug, failed ReadSample, and failed video-processor conversion by stopping cleanly and reporting a useful error.
@@ -89,7 +91,8 @@ At startup log:
 - Flutter adapter LUID and selected D3D11 adapter;
 - whether the sample is an actual DXGI surface;
 - selected mode: D3D11_DIRECT, GPU_UPLOAD_YUY2, GPU_UPLOAD_NV12, or CPU_RGBA_FALLBACK;
-- video-processor format support and every fallback reason.
+- video-processor format support and every fallback reason;
+- runtime submitted FPS, native read/poll duration, and Flutter texture submission duration.
 
 ## Acceptance criteria
 
