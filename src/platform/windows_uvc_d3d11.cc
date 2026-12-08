@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -573,7 +574,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     if (SUCCEEDED(hr)) hr = media_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     if (SUCCEEDED(hr)) {
       hr = c.reader->SetCurrentMediaType(
-          MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, media_type.Get());
+          static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, media_type.Get());
     }
     if (FAILED(hr)) {
       sprintf_s(last_error, "Media Foundation rejected %s %ux%u@%u (0x%08X)",
@@ -583,7 +584,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
 
     ComPtr<IMFMediaType> actual;
     hr = c.reader->GetCurrentMediaType(
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, &actual);
+        static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &actual);
     UINT32 actual_width = 0, actual_height = 0, rate_num = 0, rate_den = 0;
     GUID actual_subtype{};
     if (FAILED(hr) ||
@@ -616,7 +617,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   handle->negotiated_type = handle->yuy2_type
       ? handle->yuy2_type : handle->nv12_type;
   hr = c.reader->SetCurrentMediaType(
-      MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+      static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr,
       handle->negotiated_type.Get());
   if (FAILED(hr)) {
     SetHrError(error, error_capacity, "Restore preferred MF media type", hr);
@@ -637,7 +638,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     handle->negotiated_type = handle->yuy2_type;
   }
   hr = c.reader->SetCurrentMediaType(
-      MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+      static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr,
       handle->negotiated_type.Get());
   if (FAILED(hr)) {
     SetHrError(error, error_capacity, "Select GPU-compatible MF media type", hr);
@@ -653,16 +654,16 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   };
   for (const auto &probe : probes) {
     if (!probe.type->Get() || !probe.supported) continue;
-    c.reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+    c.reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
     hr = c.reader->SetCurrentMediaType(
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, probe.type->Get());
+        static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, probe.type->Get());
     if (FAILED(hr)) continue;
     ComPtr<IMFSample> probe_sample;
     DWORD flags = 0;
     LONGLONG timestamp = 0;
     for (int attempt = 0; attempt < 5 && !probe_sample; ++attempt) {
       hr = c.reader->ReadSample(
-          MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
+          static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr,
           &flags, &timestamp, &probe_sample);
       if (FAILED(hr)) break;
     }
@@ -686,9 +687,9 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       uvc_d3d11_close(handle);
       return -1;
     }
-    c.reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+    c.reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
     hr = c.reader->SetCurrentMediaType(
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+        static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr,
         handle->negotiated_type.Get());
     if (FAILED(hr)) {
       SetHrError(error, error_capacity, "Select GPU upload media type", hr);
@@ -721,7 +722,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   LONGLONG timestamp = 0;
   ComPtr<IMFSample> sample;
   HRESULT hr = c.reader->ReadSample(
-      MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
+      static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr,
       &stream_flags, &timestamp, &sample);
   if (FAILED(hr)) {
     SetHrError(error, error_capacity, "IMFSourceReader::ReadSample", hr);
@@ -804,7 +805,7 @@ extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque) {
   auto &c = handle->capture;
   const bool mf_started = c.mf_started;
   const bool com_initialized = c.com_initialized;
-  if (c.reader) c.reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+  if (c.reader) c.reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
   if (c.media_source) c.media_source->Shutdown();
   delete handle;
   if (mf_started) MFShutdown();
