@@ -553,10 +553,15 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
   }
   if (!locked_2d) {
     hr = buffer->Lock(&data, &max_length, &current_length);
-    if (FAILED(hr) || !data) {
-      if (SUCCEEDED(hr)) buffer->Unlock();
+    if (FAILED(hr)) {
       SetHrError(error, error_capacity,
                  "IMFMediaBuffer::Lock/IMF2DBuffer::Lock2D", hr);
+      return false;
+    }
+    if (!data) {
+      buffer->Unlock();
+      SetError(error, error_capacity,
+               "IMFMediaBuffer::Lock returned a null sample pointer");
       return false;
     }
   }
