@@ -99,19 +99,3 @@ At startup log:
 6. Device removal/unplug and format changes do not leak resources or leave a stale Flutter texture.
 7. Runtime diagnostics make the selected path and fallback reason unambiguous.
 8. Windows x64 portable CI build passes before hardware testing.
-
-## Static audit finding: Flutter GPU shared-surface synchronization
-
-The pinned `flutter_gpu_texture_renderer` Windows implementation currently owns one shared
-output texture per registered Flutter texture. Its surface callback sets `rendering_` to
-true and its release callback sets it to false, but `D3D11Output::EnsureTexture()` only
-prints a message when `rendering_` is true and still calls `CopyResource()` on that same
-shared surface. The release callback also writes `rendering_` without taking the mutex
-used by `EnsureTexture()`.
-
-This is a source-confirmed cross-thread synchronization defect and a plausible direct cause
-of intermittent tearing or partially updated frames. The current backend intentionally
-does not modify either texture plugin; fixing this properly requires changing or vendoring
-the pinned GPU texture renderer (at minimum, serialize release-state access and do not write
-the shared surface while Flutter owns it; a multi-buffer surface ring is the more robust
-design). The native input-sample lifetime fix does not address this output-side race.
