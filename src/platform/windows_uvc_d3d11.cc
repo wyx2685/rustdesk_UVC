@@ -799,7 +799,15 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       c.input_format = DXGI_FORMAT_NV12;
       handle->negotiated_type = handle->nv12_type;
     } else {
-      SetError(error, error_capacity, "No MF media type can be converted by the D3D11 video processor");
+      char message[1400] = {};
+      _snprintf_s(message, sizeof(message), _TRUNCATE,
+                  "No common camera/GPU input format for %ux%u@%u: "
+                  "D3D11 YUY2=%s NV12=%s; native modes: %s",
+                  width, height, fps,
+                  c.supports_yuy2 ? "supported" : "unsupported",
+                  c.supports_nv12 ? "supported" : "unsupported",
+                  native_mode_summary.empty() ? "(none)" : native_mode_summary.c_str());
+      SetError(error, error_capacity, message);
       uvc_d3d11_close(handle);
       return -1;
     }
