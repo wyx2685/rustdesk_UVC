@@ -793,8 +793,15 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   }
 
 
-  const bool native_yuy2_found = handle->yuy2_type.Get() != nullptr;
-  const bool native_nv12_found = handle->nv12_type.Get() != nullptr;
+  // Keep independent COM references to the enumerated native candidates.
+  // Source Reader probing can change its active type; the candidate objects
+  // must remain alive until direct-surface probing and CPU-upload selection
+  // have both completed.
+  ComPtr<IMFMediaType> camera_yuy2_type = handle->yuy2_type;
+  ComPtr<IMFMediaType> camera_nv12_type = handle->nv12_type;
+
+  const bool native_yuy2_found = camera_yuy2_type.Get() != nullptr;
+  const bool native_nv12_found = camera_nv12_type.Get() != nullptr;
 
   if (!native_yuy2_found && !native_nv12_found) {
     char message[1400] = {};
@@ -810,9 +817,9 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     return -1;
   }
 
-  c.input_format = handle->yuy2_type ? DXGI_FORMAT_YUY2 : DXGI_FORMAT_NV12;
-  handle->negotiated_type = handle->yuy2_type
-      ? handle->yuy2_type : handle->nv12_type;
+  c.input_format = camera_yuy2_type ? DXGI_FORMAT_YUY2 : DXGI_FORMAT_NV12;
+  handle->negotiated_type = camera_yuy2_type
+      ? camera_yuy2_type : camera_nv12_type;
   hr = c.reader->SetCurrentMediaType(
       static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr,
       handle->negotiated_type.Get());
@@ -861,8 +868,8 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   // Probe actual DXGI-backed samples for both native formats before choosing
   // a CPU-backed sample. This is the requested Direct > YUY2 > NV12 priority.
   const struct Probe { ComPtr<IMFMediaType> *type; DXGI_FORMAT format; bool supported; } probes[] = {
-      {&handle->yuy2_type, DXGI_FORMAT_YUY2, c.supports_yuy2},
-      {&handle->nv12_type, DXGI_FORMAT_NV12, c.supports_nv12},
+      {&camera_yuy2_type, DXGI_FORMAT_YUY2, c.supports_yuy2},
+      {&camera_nv12_type, DXGI_FORMAT_NV12, c.supports_nv12},
   };
   for (const auto &probe : probes) {
     if (!probe.type->Get() || !probe.supported) continue;
@@ -899,17 +906,36 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   }
 
   if (!handle->first_frame_ready) {
-    const bool camera_yuy2_now = handle->yuy2_type.Get() != nullptr;
-    const bool camera_nv12_now = handle->nv12_type.Get() != nullptr;
+    // Prefer the independently retained native candidates. As a defensive
+    // recovery, the initially selected negotiated type is also a valid
+    // candidate if a driver/Source Reader has caused one candidate slot to
+    // become empty during probing.
+    if (!camera_yuy2_type && handle->negotiated_type) {
+      GUID selected_subtype{};
+      if (SUCCEEDED(handle->negotiated_type->GetGUID(MF_MT_SUBTYPE, &selected_subtype)) &&
+          selected_subtype == MFVideoFormat_YUY2) {
+        camera_yuy2_type = handle->negotiated_type;
+      }
+    }
+    if (!camera_nv12_type && handle->negotiated_type) {
+      GUID selected_subtype{};
+      if (SUCCEEDED(handle->negotiated_type->GetGUID(MF_MT_SUBTYPE, &selected_subtype)) &&
+          selected_subtype == MFVideoFormat_NV12) {
+        camera_nv12_type = handle->negotiated_type;
+      }
+    }
+
+    const bool camera_yuy2_now = camera_yuy2_type.Get() != nullptr;
+    const bool camera_nv12_now = camera_nv12_type.Get() != nullptr;
     const bool common_yuy2 = camera_yuy2_now && c.supports_yuy2;
     const bool common_nv12 = camera_nv12_now && c.supports_nv12;
 
     if (common_yuy2) {
       c.input_format = DXGI_FORMAT_YUY2;
-      handle->negotiated_type = handle->yuy2_type;
+      handle->negotiated_type = camera_yuy2_type;
     } else if (common_nv12) {
       c.input_format = DXGI_FORMAT_NV12;
-      handle->negotiated_type = handle->nv12_type;
+      handle->negotiated_type = camera_nv12_type;
     } else {
       char message[4096] = {};
       _snprintf_s(message, sizeof(message), _TRUNCATE,
@@ -945,6 +971,46 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       return -1;
     }
   }
+
+  // Verify the Source Reader's actual current output type rather than
+  // assuming SetCurrentMediaType accepted the requested native type verbatim.
+  ComPtr<IMFMediaType> actual_current_type;
+  hr = c.reader->GetCurrentMediaType(
+      static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+      &actual_current_type);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "GetCurrentMediaType after UVC negotiation", hr);
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+  GUID actual_subtype{};
+  UINT32 actual_width = 0;
+  UINT32 actual_height = 0;
+  UINT32 actual_rate_num = 0;
+  UINT32 actual_rate_den = 0;
+  if (FAILED(actual_current_type->GetGUID(MF_MT_SUBTYPE, &actual_subtype)) ||
+      FAILED(MFGetAttributeSize(actual_current_type.Get(), MF_MT_FRAME_SIZE,
+                                &actual_width, &actual_height)) ||
+      FAILED(MFGetAttributeRatio(actual_current_type.Get(), MF_MT_FRAME_RATE,
+                                 &actual_rate_num, &actual_rate_den)) ||
+      actual_rate_den == 0 ||
+      actual_width != width || actual_height != height ||
+      static_cast<uint64_t>(actual_rate_num) !=
+          static_cast<uint64_t>(fps) * actual_rate_den ||
+      (actual_subtype != MFVideoFormat_YUY2 &&
+       actual_subtype != MFVideoFormat_NV12)) {
+    char message[512] = {};
+    _snprintf_s(message, sizeof(message), _TRUNCATE,
+                "Source Reader negotiated an unexpected output type: subtype=%08X %ux%u %u/%u; requested %ux%u@%u",
+                actual_subtype.Data1, actual_width, actual_height,
+                actual_rate_num, actual_rate_den, width, height, fps);
+    SetError(error, error_capacity, message);
+    uvc_d3d11_close(handle);
+    return -1;
+  }
+  handle->negotiated_type = actual_current_type;
+  c.input_format = actual_subtype == MFVideoFormat_YUY2
+      ? DXGI_FORMAT_YUY2 : DXGI_FORMAT_NV12;
 
   // The direct-surface probe may select a different native subtype than the
   // initial upload preference. Apply color metadata from the final subtype.
