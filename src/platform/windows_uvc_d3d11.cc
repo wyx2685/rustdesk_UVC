@@ -524,7 +524,16 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
     hr = buffer_2d->Lock2D(&data, &stride);
     if (SUCCEEDED(hr) && data) {
       locked_2d = true;
-      buffer_2d->GetContiguousLength(&current_length);
+      hr = buffer_2d->GetContiguousLength(&current_length);
+      if (FAILED(hr)) {
+        hr = buffer->GetCurrentLength(&current_length);
+      }
+      if (FAILED(hr)) {
+        buffer_2d->Unlock2D();
+        SetHrError(error, error_capacity,
+                   "IMF2DBuffer::GetContiguousLength/GetCurrentLength", hr);
+        return false;
+      }
     } else if (SUCCEEDED(hr)) {
       buffer_2d->Unlock2D();
     }
@@ -532,15 +541,18 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
   if (!locked_2d) {
     hr = buffer->Lock(&data, &max_length, &current_length);
     if (FAILED(hr) || !data) {
-      SetHrError(error, error_capacity, "IMFMediaBuffer::Lock/IMF2DBuffer::Lock2D", hr);
+      if (SUCCEEDED(hr)) buffer->Unlock();
+      SetHrError(error, error_capacity,
+                 "IMFMediaBuffer::Lock/IMF2DBuffer::Lock2D", hr);
       return false;
     }
   }
 
+  const UINT64 minimum_row_bytes = static_cast<UINT64>(capture->width) *
+      (capture->input_format == DXGI_FORMAT_YUY2 ? 2u : 1u);
   if (stride == 0) {
     UINT32 stride_u = 0;
-    stride = static_cast<LONG>(capture->width *
-        (capture->input_format == DXGI_FORMAT_YUY2 ? 2 : 1));
+    stride = static_cast<LONG>(minimum_row_bytes);
     if (SUCCEEDED(media_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_u))) {
       stride = static_cast<LONG>(stride_u);
     }
@@ -551,10 +563,33 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
     SetError(error, error_capacity, "Negative MF sample stride is not supported by the D3D11 upload path");
     return false;
   }
+  if (static_cast<UINT64>(stride) < minimum_row_bytes) {
+    if (locked_2d) buffer_2d->Unlock2D();
+    else buffer->Unlock();
+    SetError(error, error_capacity,
+             "MF sample stride is smaller than the negotiated pixel row");
+    return false;
+  }
+  if ((capture->input_format == DXGI_FORMAT_NV12 &&
+       ((capture->width & 1u) || (capture->height & 1u))) ||
+      (capture->input_format == DXGI_FORMAT_YUY2 && (capture->width & 1u))) {
+    if (locked_2d) buffer_2d->Unlock2D();
+    else buffer->Unlock();
+    SetError(error, error_capacity,
+             "YUY2/NV12 GPU upload requires even frame dimensions");
+    return false;
+  }
   const UINT64 required = capture->input_format == DXGI_FORMAT_NV12
       ? static_cast<UINT64>(stride) * capture->height * 3 / 2
       : static_cast<UINT64>(stride) * capture->height;
 
+  if (required > UINT_MAX) {
+    if (locked_2d) buffer_2d->Unlock2D();
+    else buffer->Unlock();
+    SetError(error, error_capacity,
+             "MF sample exceeds the D3D11 upload size limit");
+    return false;
+  }
   if (current_length < required) {
     if (locked_2d) buffer_2d->Unlock2D();
     else buffer->Unlock();
