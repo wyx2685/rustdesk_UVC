@@ -100,6 +100,10 @@ bool EnsureCpuInputTexture(Capture *capture, char *error,
 
 bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
                                 char *error, uint32_t error_capacity) {
+  if (adapter_luid == 0) {
+    SetError(error, error_capacity, "Flutter GPU renderer did not provide a valid adapter LUID");
+    return false;
+  }
   ComPtr<IDXGIFactory1> factory;
   HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
   if (FAILED(hr)) {
@@ -344,6 +348,14 @@ bool TryDirectSample(Capture *capture, IMFSample *sample,
 bool UploadCpuSample(Capture *capture, IMFSample *sample,
                      IMFMediaType *media_type,
                      char *error, uint32_t error_capacity) {
+  GUID subtype{};
+  if (SUCCEEDED(media_type->GetGUID(MF_MT_SUBTYPE, &subtype))) {
+    if (subtype == MFVideoFormat_YUY2) {
+      capture->input_format = DXGI_FORMAT_YUY2;
+    } else if (subtype == MFVideoFormat_NV12) {
+      capture->input_format = DXGI_FORMAT_NV12;
+    }
+  }
   ComPtr<IMFMediaBuffer> buffer;
   HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
   if (FAILED(hr)) {
