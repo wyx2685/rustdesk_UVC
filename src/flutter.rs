@@ -1868,13 +1868,8 @@ pub fn session_set_size(session_id: SessionID, display: usize, width: usize, hei
 pub fn local_uvc_list() -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        match scrap::camera::Cameras::all_info() {
-            Ok(cameras) => {
-                let camera_ids = scrap::camera::Cameras::get_camera_ids()
-                    .unwrap_or_else(|e| {
-                        log::warn!("Failed to enumerate stable UVC device IDs: {e}");
-                        Vec::new()
-                    });
+        match scrap::camera::Cameras::all_info_with_ids() {
+            Ok((cameras, camera_ids)) => {
                 let devices: Vec<_> = cameras
                     .into_iter()
                     .enumerate()
@@ -2064,6 +2059,7 @@ impl LocalUvcRecorder {
 #[cfg(all(target_os = "windows", feature = "vram"))]
 fn local_uvc_start_d3d11_inner(
     index: usize,
+    camera_symbolic_link: String,
     gpu_output_ptr: usize,
     width: u32,
     height: u32,
@@ -2076,12 +2072,11 @@ fn local_uvc_start_d3d11_inner(
     if gpu_output_ptr == 0 {
         bail!("Invalid UVC GPU texture output pointer");
     }
-    let camera_symbolic_link = scrap::camera::Cameras::get_camera_ids()?
-        .get(index)
-        .cloned()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| anyhow!("Could not resolve the selected UVC device symbolic link"))?;
-    let camera_symbolic_link = CString::new(camera_symbolic_link)
+    let camera_symbolic_link = if camera_symbolic_link.is_empty() {
+        bail!("Selected UVC device has no stable symbolic link");
+    } else {
+        CString::new(camera_symbolic_link)
+    }
         .map_err(|_| anyhow!("Selected UVC device symbolic link contains an embedded NUL"))?;
     log::info!(
         "[UVC-GPU] D3D11 startup requested: device_index={}, {}x{}@{}, preferred_format={}",
@@ -2401,6 +2396,7 @@ fn local_uvc_start_d3d11_inner(
 
 fn local_uvc_start_inner(
     index: usize,
+    camera_symbolic_link: Option<String>,
     texture_ptr: usize,
     requested_format: Option<(u32, u32, u32, String)>,
     owner: Option<SessionID>,
@@ -2410,6 +2406,7 @@ fn local_uvc_start_inner(
         if let Some(preferred_format) = format.strip_prefix("gpu:") {
             return local_uvc_start_d3d11_inner(
                 index,
+                camera_symbolic_link.unwrap_or_default(),
                 texture_ptr,
                 *width,
                 *height,
@@ -2667,12 +2664,13 @@ fn local_uvc_start_inner(
 
 /// Start local UVC capture using the backend's default mode.
 pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
-    local_uvc_start_inner(index, texture_ptr, None, None)
+    local_uvc_start_inner(index, None, texture_ptr, None, None)
 }
 
 /// Start local UVC capture using an explicitly selected resolution, frame rate and pixel format.
 pub fn local_uvc_start_with_format(
     index: usize,
+    camera_symbolic_link: String,
     width: u32,
     height: u32,
     fps: u32,
@@ -2682,6 +2680,7 @@ pub fn local_uvc_start_with_format(
 ) -> ResultType<()> {
     local_uvc_start_inner(
         index,
+        Some(camera_symbolic_link),
         texture_ptr,
         Some((width, height, fps, pixel_format)),
         Some(owner),
