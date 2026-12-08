@@ -1,0 +1,101 @@
+# Windows UVC D3D11 Capture Backend
+
+## Goal
+
+Replace the Windows local-UVC preview's CPU RGBA decode/upload path with a native Media Foundation + D3D11 path where supported, while preserving the existing Nokhwa/RGBA implementation as a compatibility fallback. Do not modify either Flutter texture plugin.
+
+The baseline is commit 423721379b5baa16b7aa245b5b653f8f37704632 (the #26-era RGBA upload path). Work stays isolated on feature/uvc-d3d11-capture.
+
+## CM540 known modes
+
+Device: UGREEN 80687 / CM540, VID_2B89 PID_0687, USB 3.0 SuperSpeed, UVC 1.10.
+
+Known SuperSpeed modes from the prior descriptor investigation:
+
+| Resolution | FPS | Native format |
+|---|---:|---|
+| 3840x2160 | 30 | NV12 |
+| 2560x1440 | 60 | NV12 |
+| 1920x1080 | 120 | NV12 |
+| 1920x1080 | 60 | P010 / YUY2 |
+| 1280x720 | 60 | NV12 / P010 / YUY2 |
+
+The runtime must still enumerate and validate the actual negotiated media type. These known modes guide preference; they must not be hard-coded as the only supported modes.
+
+## Runtime selection policy
+
+For the selected resolution and frame rate, choose the best working path in this order:
+
+1. **MF D3D11 surface path**: create a D3D11 device on the same adapter as Flutter's GPU texture renderer; provide an IMFDXGIDeviceManager to the Source Reader; request the native YUY2/NV12 media type; accept this path only when the returned sample actually exposes an IMFDXGIBuffer / ID3D11Texture2D and it can be consumed by the D3D11 video processor.
+2. **YUY2 CPU-sample → GPU upload**: request the exact YUY2 mode, copy the locked MF sample into a D3D11 YUY2 input texture, then convert on GPU.
+3. **NV12 CPU-sample → GPU upload**: request the exact NV12 mode, upload to a D3D11 NV12 input texture, then convert on GPU.
+4. **Existing CPU fallback**: retain Nokhwa's existing MJPEG/YUYV/NV12-to-RGBA path and PixelBuffer renderer if GPU initialization, format negotiation, sample access, video-processor conversion, or output submission fails.
+
+P010 is not preferred in the first implementation. It may be added later as an explicit 10-bit GPU input path after the YUY2/NV12 paths are stable. Never silently treat P010 as NV12.
+
+## Important format boundary
+
+The existing FlutterGpuTextureRenderer D3D11 output advertises kFlutterDesktopPixelFormatBGRA8888 and copies the supplied texture resource into its shared output texture. Therefore the texture passed to FlutterGpuTextureRendererPluginCApiSetTexture must already be a BGRA8 output texture of the expected dimensions.
+
+A raw NV12 or YUY2 capture texture must not be passed directly to that API. The capture backend must first convert it to BGRA8 on the GPU, preferably with the D3D11 video processor (and a shader fallback only if needed).
+
+## Architecture
+
+### Capture backend
+
+A Windows-only native backend owns:
+
+- Media Foundation startup/shutdown and camera source lifetime.
+- Device enumeration by the same stable symbolic-link identity used by the UI.
+- D3D11 device creation on Flutter renderer's adapter LUID.
+- IMFDXGIDeviceManager and Source Reader setup.
+- Exact media-type negotiation (subtype, frame size, frame rate).
+- D3D11 direct-surface sample detection.
+- CPU sample fallback for YUY2/NV12.
+- D3D11 input textures and video-processor conversion to BGRA8.
+- Latest-frame semantics; no unbounded frame queue.
+
+### Flutter output
+
+Reuse the existing flutter_gpu_texture_renderer plugin and its C API. The Dart UVC model must own both texture types during migration:
+
+- GPU output/texture ID for D3D11 modes.
+- Existing RGBA output/texture ID for CPU fallback.
+
+The native start result must identify the active render path so Flutter displays the matching texture ID. Stop must halt capture before unregistering either texture.
+
+### Rust frame / recording integration
+
+Normal preview must not read GPU frames back to CPU. Screenshot and recording are opt-in and may request a one-shot D3D11 staging readback to BGRA/RGBA. This keeps the normal 1080p60 path free of per-frame CPU readback while preserving existing screenshot/recording behavior.
+
+### Resource and thread rules
+
+- One capture thread owns the MF Source Reader and its sample lifetime.
+- One D3D11 immediate context is used from that owner thread, or all access is serialized explicitly.
+- A returned capture texture remains alive until the renderer has completed its copy. The output API currently copies synchronously on its call path; retain the source texture through the call.
+- Recreate input/output textures when width, height, or subtype changes.
+- Handle device removal, camera unplug, failed ReadSample, and failed video-processor conversion by stopping cleanly and reporting a useful error.
+- Release MF samples, buffers, source reader, media source, video processor views, textures, context, device manager, and D3D11 device in reverse ownership order.
+- Do not modify the independent RGBA or GPU texture plugin repositories.
+
+## Diagnostics
+
+At startup log:
+
+- selected camera symbolic link / friendly name;
+- requested and negotiated subtype, dimensions and frame rate;
+- Flutter adapter LUID and selected D3D11 adapter;
+- whether the sample is an actual DXGI surface;
+- selected mode: D3D11_DIRECT, GPU_UPLOAD_YUY2, GPU_UPLOAD_NV12, or CPU_RGBA_FALLBACK;
+- video-processor format support and every fallback reason.
+
+## Acceptance criteria
+
+1. Existing #26 CPU fallback still works, including audio, keyboard/mouse behavior, screenshots, and recording.
+2. On CM540 1920x1080@60 YUY2, the runtime prefers D3D11 direct surface when actually available; otherwise GPU-upload YUY2.
+3. On CM540 3840x2160@30, 2560x1440@60 and 1920x1080@120, NV12 is handled by the GPU path when direct surfaces are unavailable.
+4. No CPU readback occurs per frame during ordinary preview.
+5. Texture submitted to Flutter GPU renderer is BGRA8, not raw YUY2/NV12/P010.
+6. Device removal/unplug and format changes do not leak resources or leave a stale Flutter texture.
+7. Runtime diagnostics make the selected path and fallback reason unambiguous.
+8. Windows x64 portable CI build passes before hardware testing.
