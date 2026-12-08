@@ -93,6 +93,7 @@ struct Capture {
   std::array<ComPtr<ID3D11VideoProcessorOutputView>, kOutputBufferCount> output_views;
   size_t current_output_index = kOutputBufferCount - 1;
   ComPtr<ID3D11Query> output_completion_query;
+  bool output_completion_failed = false;
   ComPtr<ID3D11Texture2D> staging_texture;
   // Direct DXGI samples must stay alive until the GPU has finished the
   // VideoProcessorBlt that reads their surfaces. SourceReader may recycle a
@@ -402,11 +403,13 @@ bool ConvertToOutput(Capture *capture,
         D3D11_ASYNC_GETDATA_DONOTFLUSH);
   }
   if (completion == S_FALSE) {
+    capture->output_completion_failed = true;
     SetError(error, error_capacity,
              "Timed out waiting for UVC BGRA output completion");
     return false;
   }
   if (FAILED(completion)) {
+    capture->output_completion_failed = true;
     SetHrError(error, error_capacity,
                "GetData(UVC BGRA output completion)", completion);
     return false;
@@ -1085,6 +1088,10 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "yuy2_direct_ok" : "nv12_direct_ok");
       break;
     }
+    if (c.output_completion_failed) {
+      uvc_d3d11_close(handle);
+      return -1;
+    }
     record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "after_yuy2_direct_fail" : "after_nv12_direct_fail");
   }
 
@@ -1257,6 +1264,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
     *out_texture = c.output_textures[c.current_output_index].Get();
     return 1;
   }
+  if (c.output_completion_failed) return -1;
 
   if (!UploadCpuSample(&c, sample.Get(), handle->negotiated_type.Get(),
                        error, error_capacity)) {
