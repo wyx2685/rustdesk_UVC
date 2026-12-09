@@ -357,6 +357,12 @@ pub type FlutterGpuTextureRendererPluginCApiSetTexture =
 pub type FlutterGpuTextureRendererPluginCApiGetAdapterLuid = unsafe extern "C" fn() -> i64;
 
 #[cfg(all(target_os = "windows", feature = "vram"))]
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmFlush() -> i32;
+}
+
+#[cfg(all(target_os = "windows", feature = "vram"))]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct UvcD3D11RuntimeStats {
@@ -2225,12 +2231,16 @@ fn local_uvc_start_d3d11_inner(
             let mut stats_set_calls = 0u64;
             let mut stats_set_total = std::time::Duration::ZERO;
             let mut stats_set_max = std::time::Duration::ZERO;
+            let mut stats_dwm_flush_calls = 0u64;
+            let mut stats_dwm_flush_total = std::time::Duration::ZERO;
+            let mut stats_dwm_flush_max = std::time::Duration::ZERO;
+            let mut stats_dwm_flush_failures = 0u64;
             macro_rules! maybe_log_uvc_stats {
                 () => {{
                     if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
                         let elapsed = stats_window_start.elapsed().as_secs_f64().max(0.001);
                         log::info!(
-                            "[UVC-GPU] Runtime: fps={:.1}, frames={}, empty_reads={}, read_avg_ms={:.2}, read_max_ms={:.2}, set_texture_avg_ms={:.2}, set_texture_max_ms={:.2}",
+                            "[UVC-GPU] Runtime: fps={:.1}, frames={}, empty_reads={}, read_avg_ms={:.2}, read_max_ms={:.2}, set_texture_avg_ms={:.2}, set_texture_max_ms={:.2}, dwm_flush_avg_ms={:.2}, dwm_flush_max_ms={:.2}, dwm_flush_failures={}",
                             stats_frames as f64 / elapsed,
                             stats_frames,
                             stats_empty_reads,
@@ -2238,6 +2248,10 @@ fn local_uvc_start_d3d11_inner(
                             stats_read_max.as_secs_f64() * 1000.0,
                             stats_set_total.as_secs_f64() * 1000.0 / stats_set_calls.max(1) as f64,
                             stats_set_max.as_secs_f64() * 1000.0,
+                            stats_dwm_flush_total.as_secs_f64() * 1000.0
+                                / stats_dwm_flush_calls.max(1) as f64,
+                            stats_dwm_flush_max.as_secs_f64() * 1000.0,
+                            stats_dwm_flush_failures,
                         );
                         let mut native = UvcD3D11RuntimeStats::default();
                         unsafe {
@@ -2284,6 +2298,10 @@ fn local_uvc_start_d3d11_inner(
                         stats_set_calls = 0;
                         stats_set_total = std::time::Duration::ZERO;
                         stats_set_max = std::time::Duration::ZERO;
+                        stats_dwm_flush_calls = 0;
+                        stats_dwm_flush_total = std::time::Duration::ZERO;
+                        stats_dwm_flush_max = std::time::Duration::ZERO;
+                        stats_dwm_flush_failures = 0;
                     }
                 }};
             }
@@ -2335,6 +2353,22 @@ fn local_uvc_start_d3d11_inner(
                 stats_set_calls += 1;
                 stats_set_total += set_texture_elapsed;
                 stats_set_max = stats_set_max.max(set_texture_elapsed);
+
+                // The Flutter GPU plugin exposes one shared output surface per
+                // Texture. Wait for DWM to flush the just-submitted DirectX
+                // update before the next frame overwrites that surface. This
+                // is deliberately limited to our local UVC producer; the
+                // original remote-video path remains unchanged.
+                let dwm_flush_started = std::time::Instant::now();
+                let dwm_flush_result = unsafe { DwmFlush() };
+                let dwm_flush_elapsed = dwm_flush_started.elapsed();
+                stats_dwm_flush_calls += 1;
+                stats_dwm_flush_total += dwm_flush_elapsed;
+                stats_dwm_flush_max = stats_dwm_flush_max.max(dwm_flush_elapsed);
+                if dwm_flush_result < 0 {
+                    stats_dwm_flush_failures += 1;
+                }
+
                 stats_frames += 1;
                 maybe_log_uvc_stats!();
 
