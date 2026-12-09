@@ -110,6 +110,7 @@ struct Capture {
   ComPtr<IMFSample> pending_sample;
   ComPtr<ID3D11VideoProcessorInputView> pending_input_view;
   bool output_gpu_pending = false;
+  bool output_handed_out = false;
   bool has_output = false;
   ULONGLONG query_started_tick_ms = 0;
 
@@ -405,6 +406,7 @@ bool ConvertToOutput(Capture *capture,
   capture->query_started_tick_ms = GetTickCount64();
   capture->context->Flush();
   capture->output_gpu_pending = true;
+  capture->output_handed_out = false;
   capture->has_output = false;
   ++capture->stats.blits_submitted;
   return true;
@@ -1145,6 +1147,18 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   // using the single output/input resources. Poll at the caller's short retry
   // interval; only after completion do we hand the frame to Flutter.
   if (c.output_gpu_pending) {
+    // Hand the frame to Flutter immediately after scheduling VideoProcessorBlt.
+    // SetTexture queues CopyResource on this same immediate context, after the
+    // blit, so it is safe without waiting for the event query. The query is
+    // retained to protect the MF sample / CPU input texture before reuse.
+    if (!c.output_handed_out) {
+      c.output_handed_out = true;
+      c.has_output = true;
+      ++c.stats.outputs_handed_out;
+      *out_texture = c.output_texture.Get();
+      return *out_texture ? 1 : -1;
+    }
+
     const HRESULT query_hr = c.context->GetData(
         c.output_completion_query.Get(), nullptr, 0,
         D3D11_ASYNC_GETDATA_DONOTFLUSH);
@@ -1158,6 +1172,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
       return -1;
     }
     c.output_gpu_pending = false;
+    c.output_handed_out = false;
     const ULONGLONG now = GetTickCount64();
     const uint64_t query_latency_ms =
         now >= c.query_started_tick_ms ? now - c.query_started_tick_ms : 0;
@@ -1170,10 +1185,6 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
     // any DXGI-backed MF sample can now be released safely.
     c.pending_sample.Reset();
     c.pending_input_view.Reset();
-    c.has_output = true;
-    ++c.stats.outputs_handed_out;
-    *out_texture = c.output_texture.Get();
-    return *out_texture ? 1 : -1;
   }
 
   DWORD stream_flags = 0;
@@ -1237,9 +1248,14 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
     c.mode = c.input_format == DXGI_FORMAT_YUY2
         ? kModeUploadYuy2 : kModeUploadNv12;
   }
-  // The frame is now in flight. The next call polls the event query instead
-  // of reading/queueing another camera sample.
-  return 0;
+  // SetTexture will queue a copy after VideoProcessorBlt on this same
+  // immediate context. Hand the texture out now; the next read polls the event
+  // query before it is allowed to read or submit another camera sample.
+  c.output_handed_out = true;
+  c.has_output = true;
+  ++c.stats.outputs_handed_out;
+  *out_texture = c.output_texture.Get();
+  return *out_texture ? 1 : -1;
 }
 
 extern "C" __declspec(dllexport) int32_t uvc_d3d11_readback(
