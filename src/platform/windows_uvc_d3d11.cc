@@ -72,7 +72,8 @@ enum CaptureMode : int32_t {
 enum ColorSettingSource : int32_t {
   kColorSourceOverride = 0,
   kColorSourceMediaFoundation = 1,
-  kColorSourceFallback = 2,
+  kColorSourceMediaFoundationUnknown = 2,
+  kColorSourceFallback = 3,
 };
 
 bool EqualsAsciiIgnoreCase(const char *left, const char *right) {
@@ -299,6 +300,11 @@ void SetVideoProcessorInputColorSpace(Capture *capture,
              capture->mf_matrix_value == MFVideoTransferMatrix_BT709) {
     capture->resolved_matrix = 1;
     capture->matrix_source = kColorSourceMediaFoundation;
+  } else if (SUCCEEDED(capture->mf_matrix_hr) &&
+             capture->mf_matrix_value == MFVideoTransferMatrix_Unknown) {
+    // Media Foundation explicitly defines Unknown as BT.709.
+    capture->resolved_matrix = 1;
+    capture->matrix_source = kColorSourceMediaFoundationUnknown;
   } else {
     capture->resolved_matrix = 1;
     capture->matrix_source = kColorSourceFallback;
@@ -1434,7 +1440,9 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_get_color_info(
   const char *matrix_source = c.matrix_source == kColorSourceOverride
       ? "UI_OVERRIDE"
       : c.matrix_source == kColorSourceMediaFoundation
-          ? "MF_METADATA" : "BT709_FALLBACK";
+          ? "MF_METADATA"
+          : c.matrix_source == kColorSourceMediaFoundationUnknown
+              ? "MF_UNKNOWN_DEFAULT_BT709" : "BT709_FALLBACK";
   const char *resolved_matrix = c.resolved_matrix == 0 ? "BT601" : "BT709";
 
   const char *requested_range = c.requested_color_range == 0 ? "PARTIAL"

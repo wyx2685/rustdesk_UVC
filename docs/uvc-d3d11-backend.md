@@ -39,8 +39,9 @@ VID/PID exception.
 The Windows UVC toolbar menu exposes three controls:
 
 - **Color Space**
-  - **Auto**: use recognized BT.601/BT.709 values from `MF_MT_YUV_MATRIX`;
-    default to BT.709 when the attribute is missing or contains an unsupported value.
+  - **Auto**: use BT.601/BT.709 from `MF_MT_YUV_MATRIX`. Media Foundation
+    defines an explicit `Unknown` value as BT.709; missing or unsupported
+    values also use the deterministic BT.709 fallback.
   - **BT.601** and **BT.709**: explicitly select the D3D11 Video Processor
     YCbCr matrix.
 - **Color Range**
