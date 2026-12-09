@@ -22,7 +22,7 @@ Known SuperSpeed modes from the prior descriptor investigation:
 
 The runtime must still enumerate and validate the actual negotiated media type. These known modes guide preference; they must not be hard-coded as the only supported modes.
 
-## Color matrix selection
+## Color controls
 
 The CM540 USB descriptor dump contains UVC VS Color Matching Descriptors with
 `bColorPrimaries=0x01`, `bTransferCharacteristics=0x01`, and
@@ -36,18 +36,31 @@ payload being decoded as BT.709 (approximately RGB 221,1,1 becoming RGB
 mode-specific discrepancy, not a device-wide truth or a reason to hard-code a
 VID/PID exception.
 
-The UVC toolbar menu exposes a **YUV decode matrix** setting:
+The Windows UVC toolbar menu exposes three controls:
 
-- **Auto**: use `MF_MT_YUV_MATRIX` when Media Foundation provides it; default
-  to BT.709 when the attribute is absent.
-- **BT.601**: explicitly force the D3D11 Video Processor to use BT.601.
-- **BT.709**: explicitly force the D3D11 Video Processor to use BT.709.
+- **Color Space**
+  - **Auto**: use `MF_MT_YUV_MATRIX` when Media Foundation provides it;
+    default to BT.709 when the attribute is absent.
+  - **BT.601** and **BT.709**: explicitly select the D3D11 Video Processor
+    YCbCr matrix.
+- **Color Range**
+  - **Auto**: use `MF_MT_VIDEO_NOMINAL_RANGE` when Media Foundation provides
+    it; retain the existing undefined-range behavior when it does not.
+  - **Partial**: explicitly select the 16-235 nominal range.
+  - **Full**: explicitly select the 0-255 nominal range.
+- **Prefer hardware acceleration (D3D11)**: enabled by default. When enabled,
+  attempt the D3D11 direct-surface/GPU-upload path first and retain the existing
+  Nokhwa/RGBA fallback on failure. When disabled, skip the D3D11 attempt and
+  use the Nokhwa/RGBA path directly.
 
-The selection is persisted with the local UVC preference and changing it while
-preview is active restarts only the local UVC capture. The override applies to
-the Windows D3D11 GPU conversion path; the Nokhwa/RGBA compatibility fallback
-retains its own decoder behavior. No device-specific matrix override is
-compiled into the native backend.
+The matrix and range overrides apply to the Windows D3D11 GPU conversion path.
+The Nokhwa/RGBA compatibility fallback retains its own decoder behavior.
+The hardware preference controls GPU video processing versus the existing
+software path; it is not the remote H.264/H.265 hardware-codec setting and does
+not add compressed-stream UVC hardware decoding. All three settings are
+persisted with the local UVC preference, and changing them while preview is
+active restarts only the local UVC capture. No device-specific matrix override
+is compiled into the native backend.
 
 ## Runtime selection policy
 
