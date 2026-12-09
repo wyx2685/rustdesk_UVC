@@ -22,6 +22,30 @@ Known SuperSpeed modes from the prior descriptor investigation:
 
 The runtime must still enumerate and validate the actual negotiated media type. These known modes guide preference; they must not be hard-coded as the only supported modes.
 
+## CM540 colorimetry
+
+The CM540 USB descriptor dump contains UVC VS Color Matching Descriptors with
+`bColorPrimaries=0x01`, `bTransferCharacteristics=0x01`, and
+`bMatrixCoefficients=0x01` (BT.709) for its uncompressed formats, including
+YUY2 and NV12. The device therefore does advertise BT.709 at the USB descriptor
+level.
+
+That does not guarantee that Windows' inbox UVC source reader copies the
+optional descriptor fields into `MF_MT_YUV_MATRIX` on each
+`IMFMediaType`. The MF attribute is a separate media-type property; the
+absence of that attribute does not mean the USB device omitted its color
+matching descriptor. The generic D3D11 fallback remains BT.709.
+
+The 1920x1080@60 CM540 YUY2 screenshot comparison shows a different result:
+the captured red samples are consistent with BT.601-encoded YUV being decoded
+as BT.709 (approximately RGB 221,1,1 becoming RGB 240,22,0), matching the
+observed UVC RGB 237,22,2. This indicates that the descriptor and actual
+payload behavior are inconsistent for this tested mode. The native backend
+therefore applies a narrowly scoped BT.601 override only to UGREEN 80687
+(`VID_2B89&PID_0687`) at 1920x1080@60 when the negotiated subtype is YUY2.
+Other devices, formats, and modes continue to honor MF color metadata and the
+existing BT.709 fallback.
+
 ## Runtime selection policy
 
 For the selected resolution and frame rate, choose the best working path in this order:
