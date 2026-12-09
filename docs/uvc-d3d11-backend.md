@@ -22,29 +22,32 @@ Known SuperSpeed modes from the prior descriptor investigation:
 
 The runtime must still enumerate and validate the actual negotiated media type. These known modes guide preference; they must not be hard-coded as the only supported modes.
 
-## CM540 colorimetry
+## Color matrix selection
 
 The CM540 USB descriptor dump contains UVC VS Color Matching Descriptors with
 `bColorPrimaries=0x01`, `bTransferCharacteristics=0x01`, and
 `bMatrixCoefficients=0x01` (BT.709) for its uncompressed formats, including
-YUY2 and NV12. The device therefore does advertise BT.709 at the USB descriptor
-level.
+YUY2 and NV12. This is the device's declared colorimetry; it is not proof that
+every delivered payload is encoded according to that declaration.
 
-That does not guarantee that Windows' inbox UVC source reader copies the
-optional descriptor fields into `MF_MT_YUV_MATRIX` on each
-`IMFMediaType`. The MF attribute is a separate media-type property; the
-absence of that attribute does not mean the USB device omitted its color
-matching descriptor. The generic D3D11 fallback remains BT.709.
+The 1920x1080@60 YUY2 screenshot comparison is consistent with a BT.601-like
+payload being decoded as BT.709 (approximately RGB 221,1,1 becoming RGB
+240,22,0, close to the observed UVC RGB 237,22,2). Keep this as an observed
+mode-specific discrepancy, not a device-wide truth or a reason to hard-code a
+VID/PID exception.
 
-The 1920x1080@60 CM540 YUY2 screenshot comparison shows a different result:
-the captured red samples are consistent with BT.601-encoded YUV being decoded
-as BT.709 (approximately RGB 221,1,1 becoming RGB 240,22,0), matching the
-observed UVC RGB 237,22,2. This indicates that the descriptor and actual
-payload behavior are inconsistent for this tested mode. The native backend
-therefore applies a narrowly scoped BT.601 override only to UGREEN 80687
-(`VID_2B89&PID_0687`) at 1920x1080@60 when the negotiated subtype is YUY2.
-Other devices, formats, and modes continue to honor MF color metadata and the
-existing BT.709 fallback.
+The UVC toolbar menu exposes a **YUV decode matrix** setting:
+
+- **Auto**: use `MF_MT_YUV_MATRIX` when Media Foundation provides it; default
+  to BT.709 when the attribute is absent.
+- **BT.601**: explicitly force the D3D11 Video Processor to use BT.601.
+- **BT.709**: explicitly force the D3D11 Video Processor to use BT.709.
+
+The selection is persisted with the local UVC preference and changing it while
+preview is active restarts only the local UVC capture. The override applies to
+the Windows D3D11 GPU conversion path; the Nokhwa/RGBA compatibility fallback
+retains its own decoder behavior. No device-specific matrix override is
+compiled into the native backend.
 
 ## Runtime selection policy
 
