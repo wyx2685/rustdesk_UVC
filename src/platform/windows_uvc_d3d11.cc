@@ -89,10 +89,9 @@ struct Capture {
   DXGI_FORMAT input_format = DXGI_FORMAT_UNKNOWN;
   bool supports_yuy2 = false;
   bool supports_nv12 = false;
-  // UGREEN 80687 / CM540 advertises BT.709 in its UVC descriptor, but the
-  // captured YUY2/NV12 pixel values match BT.601 encoding. This per-device
-  // quirk overrides the descriptor/MF metadata for the actual payload.
-  bool force_bt601_matrix = false;
+  // The observed CM540 1080p60 YUY2 payload matches BT.601 despite its
+  // UVC Color Matching Descriptor advertising BT.709.
+  bool cm540_1080p60_yuy2_bt601_quirk = false;
   CaptureMode mode = kModePending;
 
   ComPtr<ID3D11Device> device;
@@ -225,10 +224,14 @@ void SetVideoProcessorInputColorSpace(Capture *capture,
   // Honor native Media Foundation metadata. Unknown matrix follows MF's
   // documented BT.709 default; unknown nominal range leaves D3D11's default.
   UINT32 yuv_matrix = MFVideoTransferMatrix_Unknown;
-  if (capture->force_bt601_matrix) {
-    // The CM540's descriptor says BT.709, but its observed YUV payload is
-    // consistent with BT.601. Decode the payload correctly instead of
-    // trusting the contradictory UVC/MF colorimetry metadata.
+  GUID subtype{};
+  const bool is_yuy2 =
+      media_type && SUCCEEDED(media_type->GetGUID(MF_MT_SUBTYPE, &subtype)) &&
+      subtype == MFVideoFormat_YUY2;
+  if (capture->cm540_1080p60_yuy2_bt601_quirk && is_yuy2) {
+    // The CM540's UVC descriptor says BT.709, but its observed 1080p60 YUY2
+    // payload matches BT.601. Correct the payload conversion rather than
+    // trusting the contradictory descriptor/MF colorimetry metadata.
     input_color_space.YCbCr_Matrix = 0;
   } else if (media_type &&
              SUCCEEDED(media_type->GetUINT32(MF_MT_YUV_MATRIX, &yuv_matrix))) {
@@ -718,8 +721,9 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   for (wchar_t &ch : normalized_symbolic_link) {
     if (ch >= L'a' && ch <= L'z') ch -= (L'a' - L'A');
   }
-  c.force_bt601_matrix =
-      normalized_symbolic_link.find(L"VID_2B89&PID_0687") != std::wstring::npos;
+  c.cm540_1080p60_yuy2_bt601_quirk =
+      normalized_symbolic_link.find(L"VID_2B89&PID_0687") != std::wstring::npos &&
+      width == 1920 && height == 1080 && fps == 60;
 
   IMFActivate *selected_activate = nullptr;
   for (UINT32 i = 0; i < device_count; ++i) {
