@@ -3054,7 +3054,35 @@ class _LocalUvcMenu extends StatelessWidget {
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to change UVC color matrix: $e')),
+        SnackBar(content: Text('Failed to change UVC color space: $e')),
+      );
+    }
+  }
+
+  Future<void> _selectColorRange(
+    BuildContext context,
+    UvcColorRange range,
+  ) async {
+    try {
+      await model.selectColorRange(range);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to change UVC color range: $e')),
+      );
+    }
+  }
+
+  Future<void> _selectHardwareAcceleration(
+    BuildContext context,
+    bool prefer,
+  ) async {
+    try {
+      await model.selectPreferHardwareAcceleration(prefer);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to change UVC hardware preference: $e')),
       );
     }
   }
@@ -3172,24 +3200,53 @@ class _LocalUvcMenu extends StatelessWidget {
               ],
             ));
 
-            items.add(_SubmenuButton(
-              ffi: ffi,
-              child: Text(
-                'YUV decode matrix (D3D11): ${model.colorMatrix.label}',
-              ),
-              menuChildren: [
-                for (final matrix in UvcColorMatrix.values)
-                  MenuButton(
-                    ffi: ffi,
-                    onPressed: () =>
-                        unawaited(_selectColorMatrix(context, matrix)),
-                    trailingIcon: model.colorMatrix == matrix
-                        ? const Icon(Icons.check, size: 18)
-                        : null,
-                    child: Text(matrix.label),
-                  ),
-              ],
-            ));
+            if (isWindows) {
+              items.add(_SubmenuButton(
+                ffi: ffi,
+                child: Text('Color Space: ${model.colorMatrix.label}'),
+                menuChildren: [
+                  for (final matrix in UvcColorMatrix.values)
+                    MenuButton(
+                      ffi: ffi,
+                      onPressed: () =>
+                          unawaited(_selectColorMatrix(context, matrix)),
+                      trailingIcon: model.colorMatrix == matrix
+                          ? const Icon(Icons.check, size: 18)
+                          : null,
+                      child: Text(matrix.label),
+                    ),
+                ],
+              ));
+
+              items.add(_SubmenuButton(
+                ffi: ffi,
+                child: Text('Color Range: ${model.colorRange.label}'),
+                menuChildren: [
+                  for (final range in UvcColorRange.values)
+                    MenuButton(
+                      ffi: ffi,
+                      onPressed: () =>
+                          unawaited(_selectColorRange(context, range)),
+                      trailingIcon: model.colorRange == range
+                          ? const Icon(Icons.check, size: 18)
+                          : null,
+                      child: Text(range.label),
+                    ),
+                ],
+              ));
+
+              items.add(MenuButton(
+                ffi: ffi,
+                onPressed: () => unawaited(_selectHardwareAcceleration(
+                  context,
+                  !model.preferHardwareAcceleration,
+                )),
+                trailingIcon: model.preferHardwareAcceleration
+                    ? const Icon(Icons.check, size: 18)
+                    : null,
+                child: const Text('Prefer hardware acceleration (D3D11)'),
+              ));
+            }
 
             items.add(MenuButton(
               ffi: ffi,

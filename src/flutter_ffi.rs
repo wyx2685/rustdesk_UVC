@@ -2397,6 +2397,7 @@ pub fn local_uvc_start_with_format(
     fps: u32,
     pixel_format: String,
     color_matrix: i32,
+    color_range: i32,
     texture_ptr: usize,
     owner: SessionID,
 ) -> String {
@@ -2408,6 +2409,7 @@ pub fn local_uvc_start_with_format(
         fps,
         pixel_format,
         color_matrix,
+        color_range,
         texture_ptr,
         owner,
     ) {

@@ -109,6 +109,52 @@ enum UvcColorMatrix {
   }
 }
 
+enum UvcColorRange {
+  auto,
+  partial,
+  full;
+
+  String get key {
+    switch (this) {
+      case UvcColorRange.auto:
+        return 'auto';
+      case UvcColorRange.partial:
+        return 'partial';
+      case UvcColorRange.full:
+        return 'full';
+    }
+  }
+
+  String get label {
+    switch (this) {
+      case UvcColorRange.auto:
+        return 'Auto (Media Foundation)';
+      case UvcColorRange.partial:
+        return 'Partial (16-235)';
+      case UvcColorRange.full:
+        return 'Full (0-255)';
+    }
+  }
+
+  int get nativeValue {
+    switch (this) {
+      case UvcColorRange.auto:
+        return -1;
+      case UvcColorRange.partial:
+        return 0;
+      case UvcColorRange.full:
+        return 1;
+    }
+  }
+
+  static UvcColorRange fromKey(Object? value) {
+    for (final range in values) {
+      if (range.key == value) return range;
+    }
+    return UvcColorRange.auto;
+  }
+}
+
 class LocalUvcPreviewModel extends ChangeNotifier {
   LocalUvcPreviewModel({
     required this.sessionId,
@@ -134,6 +180,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   LocalUvcDevice? selectedDevice;
   LocalUvcFormat? selectedFormat;
   UvcColorMatrix colorMatrix = UvcColorMatrix.auto;
+  UvcColorRange colorRange = UvcColorRange.auto;
+  bool preferHardwareAcceleration = true;
   bool isLoadingFormats = false;
   int textureId = -1;
   int _textureKey = -1;
@@ -166,6 +214,9 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       if (raw == null || raw.isEmpty) { await refresh(); return; }
       final saved = jsonDecode(raw) as Map<String, dynamic>;
       colorMatrix = UvcColorMatrix.fromKey(saved['color_matrix']);
+      colorRange = UvcColorRange.fromKey(saved['color_range']);
+      // Preserve the current D3D11-first behavior for existing preferences.
+      preferHardwareAcceleration = saved['prefer_hardware_acceleration'] != false;
       await refresh();
       final savedId = saved['device_id'] as String?;
       var matches = savedId == null || savedId.isEmpty
@@ -202,6 +253,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
         'device': deviceName,
         'format': formatKey,
         'color_matrix': colorMatrix.key,
+        'color_range': colorRange.key,
+        'prefer_hardware_acceleration': preferHardwareAcceleration,
       }));
     } catch (e) {
       debugPrint('Failed to save UVC preference: $e');
@@ -485,6 +538,48 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     }
   }
 
+  Future<void> selectColorRange(UvcColorRange range) async {
+    if (_disposed || range == colorRange) return;
+    final previous = colorRange;
+    final wasActive = isActive;
+    colorRange = range;
+    notifyListeners();
+
+    try {
+      if (wasActive && selectedDevice != null && selectedFormat != null) {
+        await start(selectedDevice!, format: selectedFormat);
+      } else {
+        await _savePreference(false);
+      }
+    } catch (_) {
+      colorRange = previous;
+      notifyListeners();
+      await _savePreference(false);
+      rethrow;
+    }
+  }
+
+  Future<void> selectPreferHardwareAcceleration(bool prefer) async {
+    if (_disposed || prefer == preferHardwareAcceleration) return;
+    final previous = preferHardwareAcceleration;
+    final wasActive = isActive;
+    preferHardwareAcceleration = prefer;
+    notifyListeners();
+
+    try {
+      if (wasActive && selectedDevice != null && selectedFormat != null) {
+        await start(selectedDevice!, format: selectedFormat);
+      } else {
+        await _savePreference(false);
+      }
+    } catch (_) {
+      preferHardwareAcceleration = previous;
+      notifyListeners();
+      await _savePreference(false);
+      rethrow;
+    }
+  }
+
   Future<void> start(
     LocalUvcDevice device, {
     LocalUvcFormat? format,
@@ -512,7 +607,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       // Prefer the existing RustDesk D3D11 texture renderer on Windows. The
       // native backend attempts MF DXGI surfaces first, then YUY2/NV12 GPU
       // upload. Any startup failure falls back to the stable RGBA path below.
-      if (isWindows) {
+      if (isWindows && preferHardwareAcceleration) {
         // Do not gate this attempt on mainHasGpuTextureRender(): that capability
         // flag can be false even when the D3D11 texture plugin is available.
         // registerTexture/output are the authoritative runtime checks; failures
@@ -535,6 +630,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
                 fps: chosenFormat.fps,
                 pixelFormat: 'gpu:${chosenFormat.pixelFormat}',
                 colorMatrix: colorMatrix.nativeValue,
+                colorRange: colorRange.nativeValue,
                 texturePtr: output,
                 owner: sessionId,
               );
@@ -586,6 +682,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
           fps: chosenFormat.fps,
           pixelFormat: chosenFormat.pixelFormat,
           colorMatrix: colorMatrix.nativeValue,
+          colorRange: colorRange.nativeValue,
           texturePtr: ptr,
           owner: sessionId,
         );

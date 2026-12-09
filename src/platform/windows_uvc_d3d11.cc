@@ -89,6 +89,8 @@ struct Capture {
   DXGI_FORMAT input_format = DXGI_FORMAT_UNKNOWN;
   // -1 = Auto (MF metadata), 0 = BT.601, 1 = BT.709.
   int32_t requested_color_matrix = -1;
+  // -1 = Auto (MF metadata), 0 = Partial (16-235), 1 = Full (0-255).
+  int32_t requested_color_range = -1;
   bool supports_yuy2 = false;
   bool supports_nv12 = false;
   CaptureMode mode = kModePending;
@@ -220,8 +222,8 @@ bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
 void SetVideoProcessorInputColorSpace(Capture *capture,
                                        IMFMediaType *media_type) {
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
-  // An explicit UI override wins. Auto honors MF matrix metadata and
-  // defaults to BT.709 when it is absent; nominal range remains metadata-driven.
+  // Explicit UI overrides win. Auto honors MF matrix/range metadata;
+  // the matrix defaults to BT.709 when its metadata is absent.
   if (capture->requested_color_matrix == 0) {
     input_color_space.YCbCr_Matrix = 0;
   } else if (capture->requested_color_matrix == 1) {
@@ -238,22 +240,30 @@ void SetVideoProcessorInputColorSpace(Capture *capture,
     }
   }
 
-  UINT32 nominal_range = MFNominalRange_Unknown;
-  if (media_type &&
-      SUCCEEDED(media_type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &nominal_range))) {
-    if (nominal_range == MFNominalRange_16_235) {
-      input_color_space.Nominal_Range =
-          D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-    } else if (nominal_range == MFNominalRange_0_255) {
-      input_color_space.Nominal_Range =
-          D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+  if (capture->requested_color_range == 0) {
+    input_color_space.Nominal_Range =
+        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+  } else if (capture->requested_color_range == 1) {
+    input_color_space.Nominal_Range =
+        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+  } else {
+    UINT32 nominal_range = MFNominalRange_Unknown;
+    if (media_type &&
+        SUCCEEDED(media_type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &nominal_range))) {
+      if (nominal_range == MFNominalRange_16_235) {
+        input_color_space.Nominal_Range =
+            D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+      } else if (nominal_range == MFNominalRange_0_255) {
+        input_color_space.Nominal_Range =
+            D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+      } else {
+        input_color_space.Nominal_Range =
+            D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
+      }
     } else {
       input_color_space.Nominal_Range =
           D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
     }
-  } else {
-    input_color_space.Nominal_Range =
-        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
   }
   capture->video_context->VideoProcessorSetStreamColorSpace(
       capture->processor.Get(), 0, &input_color_space);
@@ -617,10 +627,11 @@ struct UvcD3D11CaptureHandle {
 extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     const char *camera_symbolic_link, uint32_t width, uint32_t height, uint32_t fps,
     int64_t adapter_luid, const char *preferred_format, int32_t color_matrix,
-    void **out_handle, char *error, uint32_t error_capacity) {
+    int32_t color_range, void **out_handle, char *error, uint32_t error_capacity) {
   if (!out_handle || !camera_symbolic_link || !camera_symbolic_link[0] ||
       width == 0 || height == 0 || fps == 0 ||
-      (color_matrix != -1 && color_matrix != 0 && color_matrix != 1)) {
+      (color_matrix != -1 && color_matrix != 0 && color_matrix != 1) ||
+      (color_range != -1 && color_range != 0 && color_range != 1)) {
     SetError(error, error_capacity, "Invalid UVC D3D11 capture arguments");
     return -1;
   }
@@ -635,6 +646,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   c.height = height;
   c.fps = fps;
   c.requested_color_matrix = color_matrix;
+  c.requested_color_range = color_range;
 
   HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   if (SUCCEEDED(hr)) c.com_initialized = true;

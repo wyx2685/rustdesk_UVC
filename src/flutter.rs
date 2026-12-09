@@ -387,6 +387,7 @@ extern "C" {
         adapter_luid: i64,
         preferred_format: *const c_char,
         color_matrix: i32,
+        color_range: i32,
         out_handle: *mut *mut c_void,
         error: *mut c_char,
         error_capacity: u32,
@@ -2090,6 +2091,7 @@ fn local_uvc_start_d3d11_inner(
     fps: u32,
     preferred_format: String,
     color_matrix: i32,
+    color_range: i32,
     owner: Option<SessionID>,
 ) -> ResultType<()> {
     use std::ffi::{CStr, CString};
@@ -2104,8 +2106,8 @@ fn local_uvc_start_d3d11_inner(
     }
         .map_err(|_| anyhow!("Selected UVC device symbolic link contains an embedded NUL"))?;
     log::info!(
-        "[UVC-GPU] D3D11 startup requested: device_index={}, {}x{}@{}, preferred_format={}, color_matrix={}",
-        index, width, height, fps, preferred_format, color_matrix
+        "[UVC-GPU] D3D11 startup requested: device_index={}, {}x{}@{}, preferred_format={}, color_matrix={}, color_range={}",
+        index, width, height, fps, preferred_format, color_matrix, color_range
     );
     let mut capture_slot = LOCAL_UVC_CAPTURE.lock().unwrap();
     if capture_slot.is_some() {
@@ -2165,6 +2167,7 @@ fn local_uvc_start_d3d11_inner(
                     adapter_luid,
                     preferred_format.as_ptr(),
                     color_matrix,
+                    color_range,
                     &mut raw_handle,
                     error.as_mut_ptr(),
                     error.len() as u32,
@@ -2525,11 +2528,12 @@ fn local_uvc_start_inner(
     texture_ptr: usize,
     requested_format: Option<(u32, u32, u32, String)>,
     color_matrix: i32,
+    color_range: i32,
     owner: Option<SessionID>,
 ) -> ResultType<()> {
-    // Only the Windows D3D11 path consumes this setting; other UVC backends
-    // retain their existing color conversion behavior.
-    let _ = color_matrix;
+    // Color overrides are consumed by the Windows D3D11 path. Other UVC
+    // backends retain their existing color conversion behavior.
+    let _ = (color_matrix, color_range);
     #[cfg(all(target_os = "windows", feature = "vram"))]
     if let Some((width, height, fps, format)) = requested_format.as_ref() {
         if let Some(preferred_format) = format.strip_prefix("gpu:") {
@@ -2542,6 +2546,7 @@ fn local_uvc_start_inner(
                 *fps,
                 preferred_format.to_owned(),
                 color_matrix,
+                color_range,
                 owner,
             );
         }
@@ -2795,7 +2800,7 @@ fn local_uvc_start_inner(
 
 /// Start local UVC capture using the backend's default mode.
 pub fn local_uvc_start(index: usize, texture_ptr: usize) -> ResultType<()> {
-    local_uvc_start_inner(index, None, texture_ptr, None, -1, None)
+    local_uvc_start_inner(index, None, texture_ptr, None, -1, -1, None)
 }
 
 /// Start local UVC capture using an explicitly selected resolution, frame rate and pixel format.
@@ -2807,6 +2812,7 @@ pub fn local_uvc_start_with_format(
     fps: u32,
     pixel_format: String,
     color_matrix: i32,
+    color_range: i32,
     texture_ptr: usize,
     owner: SessionID,
 ) -> ResultType<()> {
@@ -2816,6 +2822,7 @@ pub fn local_uvc_start_with_format(
         texture_ptr,
         Some((width, height, fps, pixel_format)),
         color_matrix,
+        color_range,
         Some(owner),
     )
 }
