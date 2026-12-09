@@ -220,8 +220,8 @@ bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
 void SetVideoProcessorInputColorSpace(Capture *capture,
                                        IMFMediaType *media_type) {
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
-  // Honor native Media Foundation metadata. Unknown matrix follows MF's
-  // documented BT.709 default; unknown nominal range leaves D3D11's default.
+  // An explicit UI override wins. Auto honors MF matrix metadata and
+  // defaults to BT.709 when it is absent; nominal range remains metadata-driven.
   if (capture->requested_color_matrix == 0) {
     input_color_space.YCbCr_Matrix = 0;
   } else if (capture->requested_color_matrix == 1) {
