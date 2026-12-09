@@ -63,6 +63,52 @@ class LocalUvcFormat {
   }
 }
 
+enum UvcColorMatrix {
+  auto,
+  bt601,
+  bt709;
+
+  String get key {
+    switch (this) {
+      case UvcColorMatrix.auto:
+        return 'auto';
+      case UvcColorMatrix.bt601:
+        return 'bt601';
+      case UvcColorMatrix.bt709:
+        return 'bt709';
+    }
+  }
+
+  String get label {
+    switch (this) {
+      case UvcColorMatrix.auto:
+        return 'Auto (Media Foundation)';
+      case UvcColorMatrix.bt601:
+        return 'BT.601';
+      case UvcColorMatrix.bt709:
+        return 'BT.709';
+    }
+  }
+
+  int get nativeValue {
+    switch (this) {
+      case UvcColorMatrix.auto:
+        return -1;
+      case UvcColorMatrix.bt601:
+        return 0;
+      case UvcColorMatrix.bt709:
+        return 1;
+    }
+  }
+
+  static UvcColorMatrix fromKey(Object? value) {
+    for (final matrix in values) {
+      if (matrix.key == value) return matrix;
+    }
+    return UvcColorMatrix.auto;
+  }
+}
+
 class LocalUvcPreviewModel extends ChangeNotifier {
   LocalUvcPreviewModel({
     required this.sessionId,
@@ -87,6 +133,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   List<LocalUvcFormat> formats = [];
   LocalUvcDevice? selectedDevice;
   LocalUvcFormat? selectedFormat;
+  UvcColorMatrix colorMatrix = UvcColorMatrix.auto;
   bool isLoadingFormats = false;
   int textureId = -1;
   int _textureKey = -1;
@@ -118,6 +165,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       final raw = await loadPreference?.call();
       if (raw == null || raw.isEmpty) { await refresh(); return; }
       final saved = jsonDecode(raw) as Map<String, dynamic>;
+      colorMatrix = UvcColorMatrix.fromKey(saved['color_matrix']);
       await refresh();
       final savedId = saved['device_id'] as String?;
       var matches = savedId == null || savedId.isEmpty
@@ -153,6 +201,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
         'device_id': deviceId,
         'device': deviceName,
         'format': formatKey,
+        'color_matrix': colorMatrix.key,
       }));
     } catch (e) {
       debugPrint('Failed to save UVC preference: $e');
@@ -415,6 +464,27 @@ class LocalUvcPreviewModel extends ChangeNotifier {
     }
   }
 
+  Future<void> selectColorMatrix(UvcColorMatrix matrix) async {
+    if (_disposed || matrix == colorMatrix) return;
+    final previous = colorMatrix;
+    final wasActive = isActive;
+    colorMatrix = matrix;
+    notifyListeners();
+
+    try {
+      if (wasActive && selectedDevice != null && selectedFormat != null) {
+        await start(selectedDevice!, format: selectedFormat);
+      } else {
+        await _savePreference(false);
+      }
+    } catch (_) {
+      colorMatrix = previous;
+      notifyListeners();
+      await _savePreference(false);
+      rethrow;
+    }
+  }
+
   Future<void> start(
     LocalUvcDevice device, {
     LocalUvcFormat? format,
@@ -464,6 +534,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
                 height: chosenFormat.height,
                 fps: chosenFormat.fps,
                 pixelFormat: 'gpu:${chosenFormat.pixelFormat}',
+                colorMatrix: colorMatrix.nativeValue,
                 texturePtr: output,
                 owner: sessionId,
               );
