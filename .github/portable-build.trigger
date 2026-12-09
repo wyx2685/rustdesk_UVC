@@ -43,3 +43,5 @@ build-request: 2026-12-09-user-selectable-uvc-yuv-matrix
 build-request: 2026-12-09-uvc-native-menu-localization
 build-request: 2026-12-09-uvc-selected-format-color-metadata-diagnostics
 build-request: 2026-12-09-restore-uvc-native-candidate-recovery
+
+build-request: 2026-12-09-upstream-1.5.5-merge
