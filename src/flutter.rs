@@ -357,12 +357,6 @@ pub type FlutterGpuTextureRendererPluginCApiSetTexture =
 pub type FlutterGpuTextureRendererPluginCApiGetAdapterLuid = unsafe extern "C" fn() -> i64;
 
 #[cfg(all(target_os = "windows", feature = "vram"))]
-#[link(name = "dwmapi")]
-extern "system" {
-    fn DwmFlush() -> i32;
-}
-
-#[cfg(all(target_os = "windows", feature = "vram"))]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct UvcD3D11RuntimeStats {
@@ -372,23 +366,17 @@ struct UvcD3D11RuntimeStats {
     samples_received: u64,
     null_samples: u64,
     stream_ticks: u64,
-    no_writable_slot: u64,
-    blocked_gpu_slots: u64,
-    blocked_ready_slots: u64,
     blits_submitted: u64,
     query_pending_polls: u64,
     queries_completed: u64,
     query_latency_total_ms: u64,
     query_latency_max_ms: u64,
-    pending_slots_peak: u64,
     outputs_handed_out: u64,
-    ready_frames_dropped: u64,
     sample_timestamp_delta_count: u64,
     sample_timestamp_delta_total_100ns: u64,
     sample_timestamp_delta_min_100ns: u64,
     sample_timestamp_delta_max_100ns: u64,
 }
-
 #[cfg(all(target_os = "windows", feature = "vram"))]
 extern "C" {
     fn uvc_d3d11_open(
@@ -2231,16 +2219,12 @@ fn local_uvc_start_d3d11_inner(
             let mut stats_set_calls = 0u64;
             let mut stats_set_total = std::time::Duration::ZERO;
             let mut stats_set_max = std::time::Duration::ZERO;
-            let mut stats_dwm_flush_calls = 0u64;
-            let mut stats_dwm_flush_total = std::time::Duration::ZERO;
-            let mut stats_dwm_flush_max = std::time::Duration::ZERO;
-            let mut stats_dwm_flush_failures = 0u64;
             macro_rules! maybe_log_uvc_stats {
                 () => {{
                     if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
                         let elapsed = stats_window_start.elapsed().as_secs_f64().max(0.001);
                         log::info!(
-                            "[UVC-GPU] Runtime: fps={:.1}, frames={}, empty_reads={}, read_avg_ms={:.2}, read_max_ms={:.2}, set_texture_avg_ms={:.2}, set_texture_max_ms={:.2}, dwm_flush_avg_ms={:.2}, dwm_flush_max_ms={:.2}, dwm_flush_failures={}",
+                            "[UVC-GPU] Runtime: fps={:.1}, frames={}, empty_reads={}, read_avg_ms={:.2}, read_max_ms={:.2}, set_texture_avg_ms={:.2}, set_texture_max_ms={:.2}",
                             stats_frames as f64 / elapsed,
                             stats_frames,
                             stats_empty_reads,
@@ -2248,10 +2232,6 @@ fn local_uvc_start_d3d11_inner(
                             stats_read_max.as_secs_f64() * 1000.0,
                             stats_set_total.as_secs_f64() * 1000.0 / stats_set_calls.max(1) as f64,
                             stats_set_max.as_secs_f64() * 1000.0,
-                            stats_dwm_flush_total.as_secs_f64() * 1000.0
-                                / stats_dwm_flush_calls.max(1) as f64,
-                            stats_dwm_flush_max.as_secs_f64() * 1000.0,
-                            stats_dwm_flush_failures,
                         );
                         let mut native = UvcD3D11RuntimeStats::default();
                         unsafe {
@@ -2267,24 +2247,19 @@ fn local_uvc_start_d3d11_inner(
                         let sample_dt_max_ms = native.sample_timestamp_delta_max_100ns as f64
                             / 10_000.0;
                         log::info!(
-                            "[UVC-GPU] Native: read_sample_calls={}, read_sample_avg_ms={:.2}, read_sample_max_ms={}, samples={}, null_samples={}, stream_ticks={}, no_slot={}, blocked_gpu_slots={}, blocked_ready_slots={}, blits={}, query_pending_polls={}, query_completed={}, query_avg_ms={:.2}, query_max_ms={}, pending_peak={}, handed_out={}, ready_dropped={}, sample_dt_avg_ms={:.2}, sample_dt_min_ms={:.2}, sample_dt_max_ms={:.2}",
+                            "[UVC-GPU] Native: read_sample_calls={}, read_sample_avg_ms={:.2}, read_sample_max_ms={}, samples={}, null_samples={}, stream_ticks={}, blits={}, query_pending_polls={}, query_completed={}, query_avg_ms={:.2}, query_max_ms={}, handed_out={}, sample_dt_avg_ms={:.2}, sample_dt_min_ms={:.2}, sample_dt_max_ms={:.2}",
                             native.read_sample_calls,
                             native.read_sample_total_ms as f64 / native.read_sample_calls.max(1) as f64,
                             native.read_sample_max_ms,
                             native.samples_received,
                             native.null_samples,
                             native.stream_ticks,
-                            native.no_writable_slot,
-                            native.blocked_gpu_slots,
-                            native.blocked_ready_slots,
                             native.blits_submitted,
                             native.query_pending_polls,
                             native.queries_completed,
                             query_avg_ms,
                             native.query_latency_max_ms,
-                            native.pending_slots_peak,
                             native.outputs_handed_out,
-                            native.ready_frames_dropped,
                             sample_dt_avg_ms,
                             sample_dt_min_ms,
                             sample_dt_max_ms,
@@ -2298,10 +2273,6 @@ fn local_uvc_start_d3d11_inner(
                         stats_set_calls = 0;
                         stats_set_total = std::time::Duration::ZERO;
                         stats_set_max = std::time::Duration::ZERO;
-                        stats_dwm_flush_calls = 0;
-                        stats_dwm_flush_total = std::time::Duration::ZERO;
-                        stats_dwm_flush_max = std::time::Duration::ZERO;
-                        stats_dwm_flush_failures = 0;
                     }
                 }};
             }
@@ -2353,21 +2324,6 @@ fn local_uvc_start_d3d11_inner(
                 stats_set_calls += 1;
                 stats_set_total += set_texture_elapsed;
                 stats_set_max = stats_set_max.max(set_texture_elapsed);
-
-                // The Flutter GPU plugin exposes one shared output surface per
-                // Texture. Wait for DWM to flush the just-submitted DirectX
-                // update before the next frame overwrites that surface. This
-                // is deliberately limited to our local UVC producer; the
-                // original remote-video path remains unchanged.
-                let dwm_flush_started = std::time::Instant::now();
-                let dwm_flush_result = unsafe { DwmFlush() };
-                let dwm_flush_elapsed = dwm_flush_started.elapsed();
-                stats_dwm_flush_calls += 1;
-                stats_dwm_flush_total += dwm_flush_elapsed;
-                stats_dwm_flush_max = stats_dwm_flush_max.max(dwm_flush_elapsed);
-                if dwm_flush_result < 0 {
-                    stats_dwm_flush_failures += 1;
-                }
 
                 stats_frames += 1;
                 maybe_log_uvc_stats!();
