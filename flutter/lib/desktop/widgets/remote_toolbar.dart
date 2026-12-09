@@ -3045,6 +3045,20 @@ class _LocalUvcMenu extends StatelessWidget {
     }
   }
 
+  Future<void> _selectColorMatrix(
+    BuildContext context,
+    UvcColorMatrix matrix,
+  ) async {
+    try {
+      await model.selectColorMatrix(matrix);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to change UVC color matrix: $e')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -3155,6 +3169,23 @@ class _LocalUvcMenu extends StatelessWidget {
                           : null,
                       child: Text(format.label),
                     ),
+              ],
+            ));
+
+            items.add(_SubmenuButton(
+              ffi: ffi,
+              child: Text('YUV decode matrix: ${model.colorMatrix.label}'),
+              menuChildren: [
+                for (final matrix in UvcColorMatrix.values)
+                  MenuButton(
+                    ffi: ffi,
+                    onPressed: () =>
+                        unawaited(_selectColorMatrix(context, matrix)),
+                    trailingIcon: model.colorMatrix == matrix
+                        ? const Icon(Icons.check, size: 18)
+                        : null,
+                    child: Text(matrix.label),
+                  ),
               ],
             ));
 
