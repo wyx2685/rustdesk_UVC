@@ -1144,8 +1144,9 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   *out_texture = nullptr;
 
   // Never block in ReadSample while the preceding VideoProcessorBlt is still
-  // using the single output/input resources. Poll at the caller's short retry
-  // interval; only after completion do we hand the frame to Flutter.
+  // using the single output/input resources. Hand its output to Flutter once,
+  // then poll the event query at the caller's short retry interval before
+  // allowing the next sample to reuse the input resources.
   if (c.output_gpu_pending) {
     // Hand the frame to Flutter immediately after scheduling VideoProcessorBlt.
     // SetTexture queues CopyResource on this same immediate context, after the
