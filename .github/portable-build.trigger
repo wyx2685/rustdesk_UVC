@@ -30,3 +30,5 @@ build-request: 2026-12-09-uvc-seven-slot-ring
 build-request: 2026-12-09-uvc-remove-two-frame-consumer-delay
 build-request: 2026-12-09-uvc-preserve-last-output-for-readback
 build-request: 2026-12-09-uvc-dwm-flush-presentation-pacing
+
+build-request: 2026-12-09-single-output-query-polling
