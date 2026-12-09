@@ -87,11 +87,10 @@ struct Capture {
   UINT height = 0;
   UINT fps = 0;
   DXGI_FORMAT input_format = DXGI_FORMAT_UNKNOWN;
+  // -1 = Auto (MF metadata), 0 = BT.601, 1 = BT.709.
+  int32_t requested_color_matrix = -1;
   bool supports_yuy2 = false;
   bool supports_nv12 = false;
-  // The observed CM540 1080p60 YUY2 payload matches BT.601 despite its
-  // UVC Color Matching Descriptor advertising BT.709.
-  bool cm540_1080p60_yuy2_bt601_quirk = false;
   CaptureMode mode = kModePending;
 
   ComPtr<ID3D11Device> device;
@@ -223,24 +222,20 @@ void SetVideoProcessorInputColorSpace(Capture *capture,
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
   // Honor native Media Foundation metadata. Unknown matrix follows MF's
   // documented BT.709 default; unknown nominal range leaves D3D11's default.
-  UINT32 yuv_matrix = MFVideoTransferMatrix_Unknown;
-  GUID subtype{};
-  const bool is_yuy2 =
-      media_type && SUCCEEDED(media_type->GetGUID(MF_MT_SUBTYPE, &subtype)) &&
-      subtype == MFVideoFormat_YUY2;
-  if (capture->cm540_1080p60_yuy2_bt601_quirk && is_yuy2) {
-    // The CM540's UVC descriptor says BT.709, but its observed 1080p60 YUY2
-    // payload matches BT.601. Correct the payload conversion rather than
-    // trusting the contradictory descriptor/MF colorimetry metadata.
+  if (capture->requested_color_matrix == 0) {
     input_color_space.YCbCr_Matrix = 0;
-  } else if (media_type &&
-             SUCCEEDED(media_type->GetUINT32(MF_MT_YUV_MATRIX, &yuv_matrix))) {
-    input_color_space.YCbCr_Matrix =
-        yuv_matrix == MFVideoTransferMatrix_BT601 ? 0 : 1;
-  } else {
-    // MF may omit the optional matrix attribute on UVC native media types.
-    // BT.709 remains the generic fallback for this capture path.
+  } else if (capture->requested_color_matrix == 1) {
     input_color_space.YCbCr_Matrix = 1;
+  } else {
+    UINT32 yuv_matrix = MFVideoTransferMatrix_Unknown;
+    if (media_type &&
+        SUCCEEDED(media_type->GetUINT32(MF_MT_YUV_MATRIX, &yuv_matrix))) {
+      input_color_space.YCbCr_Matrix =
+          yuv_matrix == MFVideoTransferMatrix_BT601 ? 0 : 1;
+    } else {
+      // Auto mode: honor MF metadata when present; use BT.709 when absent.
+      input_color_space.YCbCr_Matrix = 1;
+    }
   }
 
   UINT32 nominal_range = MFNominalRange_Unknown;
@@ -621,10 +616,11 @@ struct UvcD3D11CaptureHandle {
 
 extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     const char *camera_symbolic_link, uint32_t width, uint32_t height, uint32_t fps,
-    int64_t adapter_luid, const char *preferred_format,
+    int64_t adapter_luid, const char *preferred_format, int32_t color_matrix,
     void **out_handle, char *error, uint32_t error_capacity) {
   if (!out_handle || !camera_symbolic_link || !camera_symbolic_link[0] ||
-      width == 0 || height == 0 || fps == 0) {
+      width == 0 || height == 0 || fps == 0 ||
+      (color_matrix != -1 && color_matrix != 0 && color_matrix != 1)) {
     SetError(error, error_capacity, "Invalid UVC D3D11 capture arguments");
     return -1;
   }
@@ -638,6 +634,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   c.width = width;
   c.height = height;
   c.fps = fps;
+  c.requested_color_matrix = color_matrix;
 
   HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   if (SUCCEEDED(hr)) c.com_initialized = true;
@@ -712,18 +709,6 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     uvc_d3d11_close(handle);
     return -1;
   }
-
-  // The Windows inbox UVC source reader does not guarantee that the
-  // optional MF_MT_YUV_MATRIX attribute mirrors the device's VS Color Matching
-  // Descriptor. Match the known CM540 device by its USB VID/PID and apply the
-  // payload-correct matrix quirk at every processor setup (including probes).
-  std::wstring normalized_symbolic_link(requested_symbolic_link.data());
-  for (wchar_t &ch : normalized_symbolic_link) {
-    if (ch >= L'a' && ch <= L'z') ch -= (L'a' - L'A');
-  }
-  c.cm540_1080p60_yuy2_bt601_quirk =
-      normalized_symbolic_link.find(L"VID_2B89&PID_0687") != std::wstring::npos &&
-      width == 1920 && height == 1080 && fps == 60;
 
   IMFActivate *selected_activate = nullptr;
   for (UINT32 i = 0; i < device_count; ++i) {
