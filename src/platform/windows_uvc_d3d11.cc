@@ -12,7 +12,6 @@
 #include <mfobjects.h>
 #include <mferror.h>
 #include <wrl/client.h>
-#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -39,17 +38,12 @@ struct UvcD3D11RuntimeStats {
   uint64_t samples_received = 0;
   uint64_t null_samples = 0;
   uint64_t stream_ticks = 0;
-  uint64_t no_writable_slot = 0;
-  uint64_t blocked_gpu_slots = 0;
-  uint64_t blocked_ready_slots = 0;
   uint64_t blits_submitted = 0;
   uint64_t query_pending_polls = 0;
   uint64_t queries_completed = 0;
   uint64_t query_latency_total_ms = 0;
   uint64_t query_latency_max_ms = 0;
-  uint64_t pending_slots_peak = 0;
   uint64_t outputs_handed_out = 0;
-  uint64_t ready_frames_dropped = 0;
   uint64_t sample_timestamp_delta_count = 0;
   uint64_t sample_timestamp_delta_total_100ns = 0;
   uint64_t sample_timestamp_delta_min_100ns = 0;
@@ -59,18 +53,13 @@ struct UvcD3D11RuntimeStats {
 extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque);
 
 namespace {
-// The 1080p60 probe measured up to 63 ms from VideoProcessorBlt submission
-// until its completion query was observed. Keep seven producer slots for that
-// latency plus capture-read scheduling margin.
-//
-// Do not add a post-submit frame-count delay before reusing a completed output
-// slot. The UVC capture thread calls Flutter's SetTexture synchronously; the
-// renderer enqueues CopyResource on this same D3D11 immediate context and
-// flushes before returning. The next VideoProcessorBlt is issued only after
-// that copy has been queued, so immediate-context command ordering protects
-// the source texture. This relies on the single-threaded handoff below; moving
-// either operation to another context/thread requires an explicit fence.
-constexpr size_t kOutputBufferCount = 7;
+// One BGRA output texture is enough because the capture thread serializes:
+// VideoProcessorBlt -> completion query -> Flutter SetTexture -> next Blt.
+// While the event query is pending, uvc_d3d11_read returns immediately rather
+// than blocking in ReadSample. Once complete, SetTexture copies the result to
+// the renderer-owned shared texture and flushes this same immediate context.
+// The next VideoProcessorBlt is therefore ordered after that source copy.
+// Keep this handoff on the capture thread and immediate context.
 
 enum CaptureMode : int32_t {
   kModePending = 0,
@@ -89,19 +78,6 @@ void SetHrError(char *out, uint32_t capacity, const char *operation, HRESULT hr)
   sprintf_s(message, "%s failed: HRESULT 0x%08X", operation, static_cast<unsigned>(hr));
   SetError(out, capacity, message);
 }
-
-struct OutputSlot {
-  ComPtr<ID3D11Texture2D> texture;
-  ComPtr<ID3D11VideoProcessorOutputView> view;
-  ComPtr<ID3D11Query> completion_query;
-  ComPtr<ID3D11Texture2D> cpu_input_texture;
-  ComPtr<IMFSample> pending_sample;
-  ComPtr<ID3D11VideoProcessorInputView> pending_input_view;
-  bool gpu_pending = false;
-  bool ready = false;
-  uint64_t frame_serial = 0;
-  ULONGLONG query_started_tick_ms = 0;
-};
 
 struct Capture {
   bool com_initialized = false;
@@ -126,28 +102,31 @@ struct Capture {
   ComPtr<ID3D11VideoContext> video_context;
   ComPtr<ID3D11VideoProcessorEnumerator> processor_enum;
   ComPtr<ID3D11VideoProcessor> processor;
-  std::array<OutputSlot, kOutputBufferCount> output_slots;
-  size_t next_output_index = 0;
-  size_t last_output_index = kOutputBufferCount;
-  uint64_t next_frame_serial = 0;
+
+  ComPtr<ID3D11Texture2D> output_texture;
+  ComPtr<ID3D11VideoProcessorOutputView> output_view;
+  ComPtr<ID3D11Query> output_completion_query;
+  ComPtr<ID3D11Texture2D> cpu_input_texture;
+  ComPtr<IMFSample> pending_sample;
+  ComPtr<ID3D11VideoProcessorInputView> pending_input_view;
+  bool output_gpu_pending = false;
+  bool output_ready = false;
+  bool has_output = false;
   bool output_completion_failed = false;
+  ULONGLONG query_started_tick_ms = 0;
+
   UvcD3D11RuntimeStats stats{};
   LONGLONG last_sample_timestamp = 0;
   ComPtr<ID3D11Texture2D> staging_texture;
 };
 
-bool EnsureCpuInputTexture(Capture *capture, size_t output_index,
-                           char *error, uint32_t error_capacity) {
-  if (output_index >= kOutputBufferCount) {
-    SetError(error, error_capacity, "Invalid UVC output slot for CPU upload");
-    return false;
-  }
-  auto &slot = capture->output_slots[output_index];
-  if (slot.cpu_input_texture) {
+bool EnsureCpuInputTexture(Capture *capture, char *error,
+                           uint32_t error_capacity) {
+  if (capture->cpu_input_texture) {
     D3D11_TEXTURE2D_DESC existing{};
-    slot.cpu_input_texture->GetDesc(&existing);
+    capture->cpu_input_texture->GetDesc(&existing);
     if (existing.Format == capture->input_format) return true;
-    slot.cpu_input_texture.Reset();
+    capture->cpu_input_texture.Reset();
   }
   D3D11_TEXTURE2D_DESC input_desc{};
   input_desc.Width = capture->width;
@@ -159,7 +138,7 @@ bool EnsureCpuInputTexture(Capture *capture, size_t output_index,
   input_desc.Usage = D3D11_USAGE_DEFAULT;
   input_desc.BindFlags = D3D11_BIND_DECODER;
   HRESULT hr = capture->device->CreateTexture2D(
-      &input_desc, nullptr, &slot.cpu_input_texture);
+      &input_desc, nullptr, &capture->cpu_input_texture);
   if (FAILED(hr)) {
     SetHrError(error, error_capacity, "Create CPU-upload input texture", hr);
     return false;
@@ -352,28 +331,25 @@ bool CreateVideoProcessor(Capture *capture, char *error,
   view_desc.Texture2D.MipSlice = 0;
   D3D11_QUERY_DESC output_query_desc{};
   output_query_desc.Query = D3D11_QUERY_EVENT;
-  for (size_t i = 0; i < kOutputBufferCount; ++i) {
-    auto &slot = capture->output_slots[i];
-    hr = capture->device->CreateTexture2D(
-        &output_desc, nullptr, &slot.texture);
-    if (FAILED(hr)) {
-      SetHrError(error, error_capacity, "Create BGRA output texture", hr);
-      return false;
-    }
-    hr = capture->video_device->CreateVideoProcessorOutputView(
-        slot.texture.Get(), capture->processor_enum.Get(),
-        &view_desc, &slot.view);
-    if (FAILED(hr)) {
-      SetHrError(error, error_capacity, "CreateVideoProcessorOutputView", hr);
-      return false;
-    }
-    hr = capture->device->CreateQuery(
-        &output_query_desc, &slot.completion_query);
-    if (FAILED(hr)) {
-      SetHrError(error, error_capacity,
-                 "Create UVC output completion query", hr);
-      return false;
-    }
+  hr = capture->device->CreateTexture2D(
+      &output_desc, nullptr, &capture->output_texture);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "Create BGRA output texture", hr);
+    return false;
+  }
+  hr = capture->video_device->CreateVideoProcessorOutputView(
+      capture->output_texture.Get(), capture->processor_enum.Get(),
+      &view_desc, &capture->output_view);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity, "CreateVideoProcessorOutputView", hr);
+    return false;
+  }
+  hr = capture->device->CreateQuery(
+      &output_query_desc, &capture->output_completion_query);
+  if (FAILED(hr)) {
+    SetHrError(error, error_capacity,
+               "Create UVC output completion query", hr);
+    return false;
   }
 
   // Do not allocate the CPU-upload texture during initialization. The
@@ -407,16 +383,11 @@ bool CreateInputView(Capture *capture, ID3D11Texture2D *texture,
   return true;
 }
 
-bool ConvertToOutput(Capture *capture, size_t output_index,
+bool ConvertToOutput(Capture *capture,
                      ID3D11VideoProcessorInputView *input_view,
                      char *error, uint32_t error_capacity) {
-  if (output_index >= kOutputBufferCount) {
-    SetError(error, error_capacity, "Invalid UVC BGRA output slot");
-    return false;
-  }
-  auto &slot = capture->output_slots[output_index];
-  if (slot.gpu_pending || slot.ready) {
-    SetError(error, error_capacity, "UVC BGRA output slot is still in use");
+  if (capture->output_gpu_pending || capture->output_ready) {
+    SetError(error, error_capacity, "UVC BGRA output is still in use");
     return false;
   }
   D3D11_VIDEO_PROCESSOR_STREAM stream{};
@@ -427,108 +398,23 @@ bool ConvertToOutput(Capture *capture, size_t output_index,
   stream.FutureFrames = 0;
   stream.pInputSurface = input_view;
   HRESULT hr = capture->video_context->VideoProcessorBlt(
-      capture->processor.Get(), slot.view.Get(), 0, 1, &stream);
+      capture->processor.Get(), capture->output_view.Get(), 0, 1, &stream);
   if (FAILED(hr)) {
     SetHrError(error, error_capacity, "VideoProcessorBlt", hr);
     return false;
   }
-  capture->context->End(slot.completion_query.Get());
-  slot.query_started_tick_ms = GetTickCount64();
+  capture->context->End(capture->output_completion_query.Get());
+  capture->query_started_tick_ms = GetTickCount64();
   capture->context->Flush();
-  slot.gpu_pending = true;
-  slot.ready = false;
-  slot.frame_serial = ++capture->next_frame_serial;
+  capture->output_gpu_pending = true;
+  capture->output_ready = false;
+  capture->has_output = false;
   ++capture->stats.blits_submitted;
-  uint64_t pending_count = 0;
-  for (const auto &pending_slot : capture->output_slots) {
-    if (pending_slot.gpu_pending) ++pending_count;
-  }
-  if (pending_count > capture->stats.pending_slots_peak) {
-    capture->stats.pending_slots_peak = pending_count;
-  }
-  capture->next_output_index = (output_index + 1) % kOutputBufferCount;
   return true;
-}
-
-bool PollOutputSlots(Capture *capture, char *error, uint32_t error_capacity) {
-  for (size_t i = 0; i < kOutputBufferCount; ++i) {
-    auto &slot = capture->output_slots[i];
-    if (!slot.gpu_pending) continue;
-    const HRESULT hr = capture->context->GetData(
-        slot.completion_query.Get(), nullptr, 0,
-        D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    if (hr == S_FALSE) {
-      ++capture->stats.query_pending_polls;
-      continue;
-    }
-    if (FAILED(hr)) {
-      capture->output_completion_failed = true;
-      SetHrError(error, error_capacity, "GetData(UVC BGRA output completion)", hr);
-      return false;
-    }
-    slot.gpu_pending = false;
-    slot.ready = true;
-    const ULONGLONG now = GetTickCount64();
-    const uint64_t query_latency_ms =
-        now >= slot.query_started_tick_ms ? now - slot.query_started_tick_ms : 0;
-    ++capture->stats.queries_completed;
-    capture->stats.query_latency_total_ms += query_latency_ms;
-    if (query_latency_ms > capture->stats.query_latency_max_ms) {
-      capture->stats.query_latency_max_ms = query_latency_ms;
-    }
-    slot.pending_sample.Reset();
-    slot.pending_input_view.Reset();
-  }
-  return true;
-}
-
-int FindWritableOutputSlot(Capture *capture) {
-  uint64_t blocked_gpu = 0;
-  uint64_t blocked_ready = 0;
-  for (size_t offset = 0; offset < kOutputBufferCount; ++offset) {
-    const size_t index = (capture->next_output_index + offset) % kOutputBufferCount;
-    auto &slot = capture->output_slots[index];
-    if (slot.gpu_pending || slot.ready) {
-      if (slot.gpu_pending) ++blocked_gpu;
-      if (slot.ready) ++blocked_ready;
-      continue;
-    }
-    capture->next_output_index = (index + 1) % kOutputBufferCount;
-    return static_cast<int>(index);
-  }
-  ++capture->stats.no_writable_slot;
-  capture->stats.blocked_gpu_slots += blocked_gpu;
-  capture->stats.blocked_ready_slots += blocked_ready;
-  return -1;
-}
-
-bool TakeNewestReadyOutput(Capture *capture, void **out_texture) {
-  size_t newest_index = kOutputBufferCount;
-  uint64_t newest_serial = 0;
-  for (size_t i = 0; i < kOutputBufferCount; ++i) {
-    const auto &slot = capture->output_slots[i];
-    if (slot.ready && (newest_index == kOutputBufferCount || slot.frame_serial > newest_serial)) {
-      newest_index = i;
-      newest_serial = slot.frame_serial;
-    }
-  }
-  if (newest_index == kOutputBufferCount) return false;
-  for (size_t i = 0; i < kOutputBufferCount; ++i) {
-    if (i != newest_index && capture->output_slots[i].ready) {
-      ++capture->stats.ready_frames_dropped;
-      capture->output_slots[i].ready = false;
-    }
-  }
-  auto &slot = capture->output_slots[newest_index];
-  slot.ready = false;
-  capture->last_output_index = newest_index;
-  ++capture->stats.outputs_handed_out;
-  *out_texture = slot.texture.Get();
-  return *out_texture != nullptr;
 }
 
 bool TryDirectSample(Capture *capture, IMFSample *sample,
-                     size_t output_index, char *error, uint32_t error_capacity) {
+                     char *error, uint32_t error_capacity) {
   if (!sample) return false;
 
   DWORD buffer_count = 0;
@@ -568,14 +454,11 @@ bool TryDirectSample(Capture *capture, IMFSample *sample,
       continue;
     }
 
-    if (output_index >= kOutputBufferCount) return false;
-    auto &slot = capture->output_slots[output_index];
-    slot.pending_sample = sample;
-    slot.pending_input_view = input_view;
-    if (!ConvertToOutput(capture, output_index, input_view.Get(),
-                         error, error_capacity)) {
-      slot.pending_sample.Reset();
-      slot.pending_input_view.Reset();
+    capture->pending_sample = sample;
+    capture->pending_input_view = input_view;
+    if (!ConvertToOutput(capture, input_view.Get(), error, error_capacity)) {
+      capture->pending_sample.Reset();
+      capture->pending_input_view.Reset();
       continue;
     }
     capture->mode = kModeDirect;
@@ -585,7 +468,7 @@ bool TryDirectSample(Capture *capture, IMFSample *sample,
 }
 
 bool UploadCpuSample(Capture *capture, IMFSample *sample,
-                     IMFMediaType *media_type, size_t output_index,
+                     IMFMediaType *media_type,
                      char *error, uint32_t error_capacity) {
   GUID subtype{};
   if (SUCCEEDED(media_type->GetGUID(MF_MT_SUBTYPE, &subtype))) {
@@ -602,9 +485,8 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
     return false;
   }
 
-  if (!EnsureCpuInputTexture(capture, output_index, error, error_capacity)) return false;
-  auto &slot = capture->output_slots[output_index];
-  auto &cpu_input_texture = slot.cpu_input_texture;
+  if (!EnsureCpuInputTexture(capture, error, error_capacity)) return false;
+  auto &cpu_input_texture = capture->cpu_input_texture;
 
   BYTE *data = nullptr;
   DWORD max_length = 0;
@@ -707,10 +589,9 @@ bool UploadCpuSample(Capture *capture, IMFSample *sample,
   }
   // Keep the input view alive until the same post-blit query that protects
   // the output texture reports completion.
-  slot.pending_input_view = input_view;
-  if (!ConvertToOutput(capture, output_index, input_view.Get(),
-                       error, error_capacity)) {
-    slot.pending_input_view.Reset();
+  capture->pending_input_view = input_view;
+  if (!ConvertToOutput(capture, input_view.Get(), error, error_capacity)) {
+    capture->pending_input_view.Reset();
     return false;
   }
   return true;
@@ -1129,7 +1010,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     }
     record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "after_yuy2_read" : "after_nv12_read");
     if (SUCCEEDED(hr) && probe_sample &&
-        TryDirectSample(&c, probe_sample.Get(), 0, error, error_capacity)) {
+        TryDirectSample(&c, probe_sample.Get(), error, error_capacity)) {
       handle->negotiated_type = *probe.type;
       handle->first_frame_scheduled = true;
       record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "yuy2_direct_ok" : "nv12_direct_ok");
@@ -1266,8 +1147,47 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   auto *handle = static_cast<UvcD3D11CaptureHandle *>(opaque);
   Capture &c = handle->capture;
   *out_texture = nullptr;
-  if (!PollOutputSlots(&c, error, error_capacity)) return -1;
-  if (TakeNewestReadyOutput(&c, out_texture)) return 1;
+
+  // Never block in ReadSample while the preceding VideoProcessorBlt is still
+  // using the single output/input resources. Poll at the caller's short retry
+  // interval; only after completion do we hand the frame to Flutter.
+  if (c.output_gpu_pending) {
+    const HRESULT query_hr = c.context->GetData(
+        c.output_completion_query.Get(), nullptr, 0,
+        D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (query_hr == S_FALSE) {
+      ++c.stats.query_pending_polls;
+      return 0;
+    }
+    if (FAILED(query_hr)) {
+      c.output_completion_failed = true;
+      SetHrError(error, error_capacity,
+                 "GetData(UVC BGRA output completion)", query_hr);
+      return -1;
+    }
+    c.output_gpu_pending = false;
+    c.output_ready = true;
+    const ULONGLONG now = GetTickCount64();
+    const uint64_t query_latency_ms =
+        now >= c.query_started_tick_ms ? now - c.query_started_tick_ms : 0;
+    ++c.stats.queries_completed;
+    c.stats.query_latency_total_ms += query_latency_ms;
+    if (query_latency_ms > c.stats.query_latency_max_ms) {
+      c.stats.query_latency_max_ms = query_latency_ms;
+    }
+    // The event query follows VideoProcessorBlt, so both the input view and
+    // any DXGI-backed MF sample can now be released safely.
+    c.pending_sample.Reset();
+    c.pending_input_view.Reset();
+  }
+
+  if (c.output_ready) {
+    c.output_ready = false;
+    c.has_output = true;
+    ++c.stats.outputs_handed_out;
+    *out_texture = c.output_texture.Get();
+    return *out_texture ? 1 : -1;
+  }
 
   DWORD stream_flags = 0;
   LONGLONG timestamp = 0;
@@ -1322,19 +1242,17 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   }
   if (timestamp > 0) c.last_sample_timestamp = timestamp;
 
-  const int output_index = FindWritableOutputSlot(&c);
-  if (output_index < 0) return 0;
-  if (!TryDirectSample(&c, sample.Get(), static_cast<size_t>(output_index),
-                       error, error_capacity)) {
+  if (!TryDirectSample(&c, sample.Get(), error, error_capacity)) {
     if (c.output_completion_failed) return -1;
     if (!UploadCpuSample(&c, sample.Get(), handle->negotiated_type.Get(),
-                         static_cast<size_t>(output_index), error, error_capacity)) {
+                         error, error_capacity)) {
       return -1;
     }
-    c.mode = c.input_format == DXGI_FORMAT_YUY2 ? kModeUploadYuy2 : kModeUploadNv12;
+    c.mode = c.input_format == DXGI_FORMAT_YUY2
+        ? kModeUploadYuy2 : kModeUploadNv12;
   }
-  if (!PollOutputSlots(&c, error, error_capacity)) return -1;
-  if (TakeNewestReadyOutput(&c, out_texture)) return 1;
+  // The frame is now in flight. The next call polls the event query instead
+  // of reading/queueing another camera sample.
   return 0;
 }
 
@@ -1354,16 +1272,11 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_readback(
     return -1;
   }
 
-  if (c.last_output_index >= kOutputBufferCount) {
-    SetError(error, error_capacity, "No submitted UVC BGRA output is available for readback");
+  if (!c.has_output || !c.output_texture) {
+    SetError(error, error_capacity, "No completed UVC BGRA output is available for readback");
     return -1;
   }
-  ID3D11Texture2D *output_texture =
-      c.output_slots[c.last_output_index].texture.Get();
-  if (!output_texture) {
-    SetError(error, error_capacity, "UVC BGRA output texture is unavailable");
-    return -1;
-  }
+  ID3D11Texture2D *output_texture = c.output_texture.Get();
 
   if (!c.staging_texture) {
     D3D11_TEXTURE2D_DESC desc{};
@@ -1433,26 +1346,23 @@ extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque) {
 
   if (c.context) {
     c.context->Flush();
-    const ULONGLONG deadline = GetTickCount64() + 2000;
-    bool pending = true;
-    while (pending && GetTickCount64() < deadline) {
-      pending = false;
-      for (auto &slot : c.output_slots) {
-        if (!slot.gpu_pending) continue;
+    if (c.output_gpu_pending && c.output_completion_query) {
+      const ULONGLONG deadline = GetTickCount64() + 2000;
+      while (GetTickCount64() < deadline) {
         const HRESULT query_hr = c.context->GetData(
-            slot.completion_query.Get(), nullptr, 0,
+            c.output_completion_query.Get(), nullptr, 0,
             D3D11_ASYNC_GETDATA_DONOTFLUSH);
         if (query_hr == S_FALSE) {
-          pending = true;
+          Sleep(1);
           continue;
         }
-        slot.gpu_pending = false;
-        slot.pending_sample.Reset();
-        slot.pending_input_view.Reset();
+        c.output_gpu_pending = false;
+        break;
       }
-      if (pending) Sleep(1);
     }
   }
+  c.pending_sample.Reset();
+  c.pending_input_view.Reset();
   if (c.media_source) c.media_source->Shutdown();
   delete handle;
   if (mf_started) MFShutdown();
