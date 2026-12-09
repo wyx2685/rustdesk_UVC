@@ -1079,18 +1079,33 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   }
   // Keep a compact trace of the candidate COM references around each MF/D3D
   // probe. The candidates must remain owned by this handle throughout probing.
-  char probe_state_trace[900] = {};
+  char probe_state_trace[2048] = {};
   auto record_probe_state = [&](const char *stage) {
-    char item[160] = {};
+    char item[320] = {};
     _snprintf_s(item, sizeof(item), _TRUNCATE,
-                "%s[Y=%p,N=%p,neg=%p];",
-                stage, handle->yuy2_type.Get(), handle->nv12_type.Get(),
-                handle->negotiated_type.Get());
+                "%s[localY=%p,localN=%p,ownedY=%p,ownedN=%p,neg=%p,requested=%u,supportY=%u,supportN=%u];",
+                stage, camera_yuy2_type.Get(), camera_nv12_type.Get(),
+                handle->yuy2_type.Get(), handle->nv12_type.Get(),
+                handle->negotiated_type.Get(),
+                static_cast<unsigned>(c.requested_input_format),
+                c.supports_yuy2 ? 1u : 0u, c.supports_nv12 ? 1u : 0u);
     if (probe_state_trace[0] != '\0') {
       strcat_s(probe_state_trace, sizeof(probe_state_trace), " ");
     }
     strcat_s(probe_state_trace, sizeof(probe_state_trace), item);
   };
+
+  // Source Reader operations may invalidate a locally retained candidate on
+  // some camera drivers. Rebind the selected subtype from the handle-owned
+  // native candidate before probing; this preserves the old recovery behavior
+  // without allowing an implicit switch to the other pixel format.
+  if (c.requested_input_format == DXGI_FORMAT_YUY2 &&
+      !camera_yuy2_type && handle->yuy2_type) {
+    camera_yuy2_type = handle->yuy2_type;
+  } else if (c.requested_input_format == DXGI_FORMAT_NV12 &&
+             !camera_nv12_type && handle->nv12_type) {
+    camera_nv12_type = handle->nv12_type;
+  }
   record_probe_state("before_probe");
 
   // Probe an actual DXGI-backed sample for the exact user-selected native
@@ -1100,8 +1115,15 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       {&camera_nv12_type, DXGI_FORMAT_NV12, c.supports_nv12},
   };
   for (const auto &probe : probes) {
-    if (probe.format != c.requested_input_format ||
-        !probe.type->Get() || !probe.supported) continue;
+    if (probe.format != c.requested_input_format) continue;
+    if (!probe.type->Get()) {
+      record_probe_state("selected_probe_skipped_missing_type");
+      continue;
+    }
+    if (!probe.supported) {
+      record_probe_state("selected_probe_skipped_unsupported");
+      continue;
+    }
     record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "before_yuy2" : "before_nv12");
     c.reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
     hr = c.reader->SetCurrentMediaType(
@@ -1138,6 +1160,23 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     const bool requested_yuy2 = c.requested_input_format == DXGI_FORMAT_YUY2;
     ComPtr<IMFMediaType> &requested_type =
         requested_yuy2 ? camera_yuy2_type : camera_nv12_type;
+    ComPtr<IMFMediaType> &owned_requested_type =
+        requested_yuy2 ? handle->yuy2_type : handle->nv12_type;
+    if (!requested_type && owned_requested_type) {
+      requested_type = owned_requested_type;
+      record_probe_state("restored_from_owned_native_type");
+    }
+    if (!requested_type && handle->negotiated_type) {
+      GUID negotiated_subtype{};
+      const GUID &expected_subtype = requested_yuy2
+          ? MFVideoFormat_YUY2 : MFVideoFormat_NV12;
+      if (SUCCEEDED(handle->negotiated_type->GetGUID(
+              MF_MT_SUBTYPE, &negotiated_subtype)) &&
+          negotiated_subtype == expected_subtype) {
+        requested_type = handle->negotiated_type;
+        record_probe_state("restored_from_negotiated_type");
+      }
+    }
     const bool camera_has_requested_type = requested_type.Get() != nullptr;
     const bool processor_supports_requested_type = requested_yuy2
         ? c.supports_yuy2 : c.supports_nv12;
@@ -1146,9 +1185,11 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       char message[4096] = {};
       _snprintf_s(message, sizeof(message), _TRUNCATE,
                   "No common camera/GPU input format for selected %s at %ux%u@%u: "
-                  "camera[YUY2=%u,NV12=%u] D3D11[YUY2=%u,NV12=%u]; native modes: %s",
+                  "camera_native[YUY2=%u,NV12=%u] selected_candidate=%p selected_supported=%u D3D11[YUY2=%u,NV12=%u]; native modes: %s",
                   InputFormatName(c.requested_input_format), width, height, fps,
                   native_yuy2_found ? 1 : 0, native_nv12_found ? 1 : 0,
+                  requested_type.Get(),
+                  processor_supports_requested_type ? 1u : 0u,
                   c.supports_yuy2 ? 1 : 0, c.supports_nv12 ? 1 : 0,
                   native_mode_summary.empty() ? "(none)" : native_mode_summary.c_str());
       size_t message_len = strlen(message);
