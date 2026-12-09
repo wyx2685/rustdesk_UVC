@@ -38,3 +38,5 @@ build-request: 2026-12-09-single-output-state-cleanup
 build-request: 2026-12-09-immediate-handoff-query-fence
 
 build-request: 2026-12-09-cm540-yuy2-bt601-payload-fix
+
+build-request: 2026-12-09-user-selectable-uvc-yuv-matrix
