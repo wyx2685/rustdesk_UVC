@@ -32,3 +32,5 @@ build-request: 2026-12-09-uvc-preserve-last-output-for-readback
 build-request: 2026-12-09-uvc-dwm-flush-presentation-pacing
 
 build-request: 2026-12-09-single-output-query-polling
+
+build-request: 2026-12-09-single-output-state-cleanup
