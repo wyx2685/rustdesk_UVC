@@ -3174,7 +3174,7 @@ class _LocalUvcMenu extends StatelessWidget {
 
             items.add(_SubmenuButton(
               ffi: ffi,
-              child: Text('YUV decode matrix: ${model.colorMatrix.label}'),
+              child: Text('YUV decode matrix (D3D11): ${model.colorMatrix.label}'),
               menuChildren: [
                 for (final matrix in UvcColorMatrix.values)
                   MenuButton(
