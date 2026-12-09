@@ -53,10 +53,9 @@ A Windows-only native backend owns:
 - D3D11 direct-surface sample detection.
 - CPU sample fallback for YUY2/NV12.
 - D3D11 input textures and video-processor conversion to BGRA8.
-- A seven-slot BGRA output ring with one producer-completion event query per slot. The capture thread polls queries without waiting per frame and hands Flutter only completed textures. The seven slots cover the observed 1080p60 producer-query latency (up to 63 ms) plus capture-read scheduling margin. There is no extra two-submission consumer delay: after a query completes, the capture thread synchronously calls Flutter's SetTexture; the existing renderer queues CopyResource on the same D3D11 immediate context and flushes before returning. The next VideoProcessorBlt is issued after that call, so same-context command ordering protects the reused source texture.
-- CPU-backed YUY2/NV12 samples use one upload input texture per output slot, so asynchronous VideoProcessorBlt work never reads from an input texture being overwritten by the next frame.
+- **One BGRA output texture, one Video Processor output view, and one D3D11 event query.** While its query is pending, uvc_d3d11_read polls and returns immediately; it does not call the blocking Source Reader. After completion, the frame is handed to Flutter. The renderer copies it into its own shared texture and flushes the same immediate context before the next VideoProcessorBlt is submitted. This keeps the output resource ordered without a producer output ring.
+- **One lazily allocated CPU-upload input texture** for YUY2/NV12 fallback. It is not overwritten until the event query after VideoProcessorBlt completes. Direct DXGI samples and their input views are retained for the same interval.
 - Latest-frame semantics; no unbounded frame queue.
-
 ### Flutter output
 
 Reuse the existing flutter_gpu_texture_renderer plugin and its C API. The Dart UVC model must own both texture types during migration:
@@ -74,15 +73,21 @@ Normal preview must not read GPU frames back to CPU. Screenshot and recording ar
 
 - One capture thread owns the MF Source Reader and its sample lifetime.
 - One D3D11 immediate context is used from that owner thread, or all access is serialized explicitly.
-- After `VideoProcessorBlt`, the capture thread ends a per-slot D3D11 event query and flushes the command stream, but does not block waiting for completion. It polls pending slots on subsequent reads and returns only a texture whose query has completed. If all slots are busy, it drops the incoming sample rather than blocking or building an unbounded queue.
-- Direct DXGI samples and their input views remain owned by the output slot until that slot's query completes. CPU-upload input textures are also slot-local and are not overwritten while their query is pending.
-- Once a completed output is handed to Flutter, the capture thread calls the GPU renderer synchronously before reading/submitting the next sample. Its `CopyResource` is queued and flushed on the same immediate context used by the Video Processor. This ordering, not a guessed number of later Flutter submissions, is the source-texture reuse guarantee. Keep these operations on the same capture thread and device context.
-- The `SetTexture` FFI binding does not report when Flutter has finished sampling the plugin-owned shared output texture. That is a separate consumer-side lifetime from the UVC source-slot lifetime. The source slot is safe to reuse after the plugin has queued and flushed its `CopyResource` on the same immediate context; the next VideoProcessorBlt is ordered after that copy. This does not prove that the plugin-owned shared output texture itself is safe to overwrite during Flutter rendering. Its release callback currently exposes no usable fence to this capture code. `SetMultithreadProtected` protects only this capture device's immediate context; it is not a cross-device synchronization primitive. Do not modify the independent texture plugin.
+- After VideoProcessorBlt, the capture thread ends one D3D11 event query and flushes the command stream. It does not block waiting for GPU completion. While the query is pending, each call to uvc_d3d11_read polls it and returns immediately; it must not enter the blocking IMFSourceReader::ReadSample path until the query completes.
+- The Direct DXGI sample and its input view remain owned by the capture state until that query completes. For CPU-backed samples, the single upload input texture and its input view are not reused until the same query completes.
+- After query completion, the capture thread synchronously calls Flutter's GPU renderer before reading/submitting the next sample. The renderer queues CopyResource and flushes on the same immediate context used by the Video Processor. The next VideoProcessorBlt is submitted only after that copy has been queued, so command ordering protects the single BGRA source texture. Keep these operations on the same capture thread and device context.
+- The SetTexture FFI binding does not report when Flutter has finished sampling the plugin-owned shared output texture. That remains a separate consumer-side lifetime from the UVC source texture. The source BGRA texture is safe to reuse after the plugin has queued and flushed its CopyResource on the same immediate context; the next VideoProcessorBlt is ordered after that copy. This does not prove that the plugin-owned shared output texture itself is safe to overwrite during Flutter rendering. Its release callback currently exposes no usable fence to this capture code. SetMultithreadProtected protects only this capture device's immediate context; it is not a cross-device synchronization primitive. Do not modify the independent texture plugin.
 - Recreate input/output textures when width, height, or subtype changes.
 - Handle device removal, camera unplug, failed ReadSample, and failed video-processor conversion by stopping cleanly and reporting a useful error.
 - Release MF samples, buffers, source reader, media source, video processor views, textures, context, device manager, and D3D11 device in reverse ownership order.
 - Do not modify the independent RGBA or GPU texture plugin repositories.
 
+### Design comparison with #48
+
+- #48 already used a single BGRA output texture and one CPU-upload input texture, but it had no event-query fence around the VideoProcessorBlt operation.
+- The current implementation keeps the important later lifetime fix: Direct DXGI samples and input views remain alive until the GPU event query completes. CPU-upload input resources are likewise not overwritten while the Video Processor is using them.
+- The previous seven-output ring was added because the query appeared to take as long as 63 ms. That measurement was polluted by the old loop: when a query was still pending, the code continued into blocking ReadSample, so the next query poll could be delayed until the next camera frame arrived. The single-output implementation now returns immediately while pending and polls at the caller's short retry interval. Query latency will therefore measure GPU completion much more closely.
+- This is intentionally not a blind rollback to #48: it restores the single-output resource model while retaining GPU completion protection and non-blocking query polling.
 ## Diagnostics
 
 At startup log:
