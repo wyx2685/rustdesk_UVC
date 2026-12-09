@@ -189,6 +189,11 @@ class LocalUvcPreviewModel extends ChangeNotifier {
   bool isActive = false;
   bool _disposed = false;
 
+  bool get canConfigureColorSettings =>
+      isWindows &&
+      preferHardwareAcceleration &&
+      (!isActive || _gpuTextureId >= 0);
+
   bool _isSameDevice(LocalUvcDevice? a, LocalUvcDevice b) {
     if (a == null) return false;
     if (a.id.isNotEmpty && b.id.isNotEmpty) return a.id == b.id;

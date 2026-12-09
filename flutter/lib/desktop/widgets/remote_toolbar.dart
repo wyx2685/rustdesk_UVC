@@ -3012,7 +3012,7 @@ class _LocalUvcMenu extends StatelessWidget {
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to start UVC preview: $e')),
+        SnackBar(content: Text('${translate("Failed to start UVC preview")}: $e')),
       );
     }
   }
@@ -3026,7 +3026,7 @@ class _LocalUvcMenu extends StatelessWidget {
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to select UVC device: $e')),
+        SnackBar(content: Text('${translate("Failed to select UVC device")}: $e')),
       );
     }
   }
@@ -3040,7 +3040,7 @@ class _LocalUvcMenu extends StatelessWidget {
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to change UVC mode: $e')),
+        SnackBar(content: Text('${translate("Failed to change UVC mode")}: $e')),
       );
     }
   }
@@ -3054,7 +3054,7 @@ class _LocalUvcMenu extends StatelessWidget {
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to change UVC color space: $e')),
+        SnackBar(content: Text('${translate("Failed to change UVC color space")}: $e')),
       );
     }
   }
@@ -3068,7 +3068,7 @@ class _LocalUvcMenu extends StatelessWidget {
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to change UVC color range: $e')),
+        SnackBar(content: Text('${translate("Failed to change UVC color range")}: $e')),
       );
     }
   }
@@ -3082,7 +3082,7 @@ class _LocalUvcMenu extends StatelessWidget {
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to change UVC hardware preference: $e')),
+        SnackBar(content: Text('${translate("Failed to change UVC hardware preference")}: $e')),
       );
     }
   }
@@ -3109,13 +3109,10 @@ class _LocalUvcMenu extends StatelessWidget {
 
         final selectedDevice = model.selectedDevice;
         final selectedFormat = model.selectedFormat;
-        final modeLabel = selectedFormat?.label ?? 'Not selected';
         return _IconSubmenuButton(
           ffi: ffi,
           icon: icon,
-          tooltip: selectedDevice == null
-              ? 'Local UVC preview'
-              : 'UVC: ${selectedDevice.name} · $modeLabel',
+          tooltip: 'Local UVC preview',
           color: model.isActive
               ? _ToolbarTheme.redColor
               : _ToolbarTheme.blueColor,
@@ -3132,34 +3129,34 @@ class _LocalUvcMenu extends StatelessWidget {
                   : selectedDevice != null && selectedFormat != null
                       ? () => unawaited(_start(context))
                       : null,
-              child: Text(
+              child: Text(translate(
                 model.isActive ? 'Stop UVC preview' : 'Start UVC preview',
-              ),
+              )),
             ));
+
+            items.add(Divider());
 
             items.add(_SubmenuButton(
               ffi: ffi,
-              child: Text(
-                selectedDevice == null
-                    ? 'Select UVC device'
-                    : 'UVC device: ${selectedDevice.name}',
-              ),
+              child: Text(translate('Video device')),
               menuChildren: [
                 if (model.devices.isEmpty)
                   MenuButton(
                     ffi: ffi,
                     onPressed: null,
-                    child: const Text('No video input devices found'),
+                    child: Text(translate('No video input devices found')),
                   )
                 else
                   for (final device in model.devices)
-                    MenuButton(
+                    RdoMenuButton<int>(
                       ffi: ffi,
-                      onPressed: () => unawaited(_selectDevice(context, device)),
-                      trailingIcon:
-                          selectedDevice?.index == device.index
-                              ? const Icon(Icons.check, size: 18)
-                              : null,
+                      value: device.index,
+                      groupValue: selectedDevice?.index,
+                      onChanged: (value) {
+                        if (value != null) {
+                          unawaited(_selectDevice(context, device));
+                        }
+                      },
                       child: Text(device.name),
                     ),
               ],
@@ -3167,91 +3164,107 @@ class _LocalUvcMenu extends StatelessWidget {
 
             items.add(_SubmenuButton(
               ffi: ffi,
-              child: Text('Resolution / FPS: $modeLabel'),
+              child: Text(translate('Resolution / FPS')),
               menuChildren: [
                 if (selectedDevice == null)
                   MenuButton(
                     ffi: ffi,
                     onPressed: null,
-                    child: const Text('Select a UVC device first'),
+                    child: Text(translate('Select a UVC device first')),
                   )
                 else if (model.isLoadingFormats)
                   MenuButton(
                     ffi: ffi,
                     onPressed: null,
-                    child: const Text('Loading supported modes...'),
+                    child: Text(translate('Loading supported modes...')),
                   )
                 else if (model.formats.isEmpty)
                   MenuButton(
                     ffi: ffi,
                     onPressed: null,
-                    child: const Text('No compatible capture modes'),
+                    child: Text(translate('No compatible capture modes')),
                   )
                 else
                   for (final format in model.formats)
-                    MenuButton(
+                    RdoMenuButton<String>(
                       ffi: ffi,
-                      onPressed: () => unawaited(_selectFormat(context, format)),
-                      trailingIcon: selectedFormat?.key == format.key
-                          ? const Icon(Icons.check, size: 18)
-                          : null,
+                      value: format.key,
+                      groupValue: selectedFormat?.key,
+                      onChanged: (value) {
+                        if (value != null) {
+                          unawaited(_selectFormat(context, format));
+                        }
+                      },
                       child: Text(format.label),
                     ),
               ],
             ));
 
             if (isWindows) {
+              items.add(Divider());
+              final colorSettingsEnabled = model.canConfigureColorSettings;
               items.add(_SubmenuButton(
                 ffi: ffi,
-                child: Text('Color Space (D3D11): ${model.colorMatrix.label}'),
+                enabled: colorSettingsEnabled,
+                child: Text(translate('Color space')),
                 menuChildren: [
                   for (final matrix in UvcColorMatrix.values)
-                    MenuButton(
+                    RdoMenuButton<UvcColorMatrix>(
                       ffi: ffi,
-                      onPressed: () =>
-                          unawaited(_selectColorMatrix(context, matrix)),
-                      trailingIcon: model.colorMatrix == matrix
-                          ? const Icon(Icons.check, size: 18)
+                      value: matrix,
+                      groupValue: model.colorMatrix,
+                      onChanged: colorSettingsEnabled
+                          ? (value) {
+                              if (value != null) {
+                                unawaited(_selectColorMatrix(context, value));
+                              }
+                            }
                           : null,
-                      child: Text(matrix.label),
+                      child: Text(translate(matrix.label)),
                     ),
                 ],
               ));
 
               items.add(_SubmenuButton(
                 ffi: ffi,
-                child: Text('Color Range (D3D11): ${model.colorRange.label}'),
+                enabled: colorSettingsEnabled,
+                child: Text(translate('Color range')),
                 menuChildren: [
                   for (final range in UvcColorRange.values)
-                    MenuButton(
+                    RdoMenuButton<UvcColorRange>(
                       ffi: ffi,
-                      onPressed: () =>
-                          unawaited(_selectColorRange(context, range)),
-                      trailingIcon: model.colorRange == range
-                          ? const Icon(Icons.check, size: 18)
+                      value: range,
+                      groupValue: model.colorRange,
+                      onChanged: colorSettingsEnabled
+                          ? (value) {
+                              if (value != null) {
+                                unawaited(_selectColorRange(context, value));
+                              }
+                            }
                           : null,
-                      child: Text(range.label),
+                      child: Text(translate(range.label)),
                     ),
                 ],
               ));
 
-              items.add(MenuButton(
+              items.add(CkbMenuButton(
                 ffi: ffi,
-                onPressed: () => unawaited(_selectHardwareAcceleration(
-                  context,
-                  !model.preferHardwareAcceleration,
-                )),
-                trailingIcon: model.preferHardwareAcceleration
-                    ? const Icon(Icons.check, size: 18)
-                    : null,
-                child: const Text('Prefer hardware acceleration (D3D11)'),
+                value: model.preferHardwareAcceleration,
+                onChanged: (value) {
+                  if (value != null) {
+                    unawaited(_selectHardwareAcceleration(context, value));
+                  }
+                },
+                child: Text(
+                    translate('Prefer hardware acceleration (D3D11)')),
               ));
             }
 
+            items.add(Divider());
             items.add(MenuButton(
               ffi: ffi,
               onPressed: () => unawaited(model.refresh()),
-              child: const Text('Refresh video devices'),
+              child: Text(translate('Refresh video devices')),
             ));
             return items;
           },
@@ -3476,17 +3489,20 @@ class _SubmenuButton extends StatelessWidget {
   final List<Widget> menuChildren;
   final Widget? child;
   final FFI ffi;
+  final bool enabled;
   const _SubmenuButton({
     Key? key,
     required this.menuChildren,
     required this.child,
     required this.ffi,
+    this.enabled = true,
   }) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return SubmenuButton(
       key: key,
+      enabled: enabled,
       child: child,
       menuChildren:
           menuChildren.map((e) => _buildPointerTrackWidget(e, ffi)).toList(),
