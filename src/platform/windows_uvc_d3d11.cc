@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cctype>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -54,12 +55,12 @@ extern "C" __declspec(dllexport) void uvc_d3d11_close(void *opaque);
 
 namespace {
 // One BGRA output texture is enough because the capture thread serializes:
-// VideoProcessorBlt -> completion query -> Flutter SetTexture -> next Blt.
-// While the event query is pending, uvc_d3d11_read returns immediately rather
-// than blocking in ReadSample. Once complete, SetTexture copies the result to
-// the renderer-owned shared texture and flushes this same immediate context.
-// The next VideoProcessorBlt is therefore ordered after that source copy.
-// Keep this handoff on the capture thread and immediate context.
+// VideoProcessorBlt -> event query -> Flutter SetTexture/CopyResource -> next
+// VideoProcessorBlt. The query protects the MF sample and reusable input
+// resources; SetTexture queues the source copy on this same immediate context
+// before the next blit is submitted. While the query is pending, Read returns
+// immediately rather than blocking in ReadSample. Keep this handoff on the
+// capture thread and immediate context.
 
 enum CaptureMode : int32_t {
   kModePending = 0,
@@ -67,6 +68,46 @@ enum CaptureMode : int32_t {
   kModeUploadYuy2 = 2,
   kModeUploadNv12 = 3,
 };
+
+enum ColorSettingSource : int32_t {
+  kColorSourceOverride = 0,
+  kColorSourceMediaFoundation = 1,
+  kColorSourceFallback = 2,
+};
+
+bool EqualsAsciiIgnoreCase(const char *left, const char *right) {
+  if (!left || !right) return false;
+  while (*left && *right) {
+    if (std::tolower(static_cast<unsigned char>(*left)) !=
+        std::tolower(static_cast<unsigned char>(*right))) {
+      return false;
+    }
+    ++left;
+    ++right;
+  }
+  return *left == *right;
+}
+
+bool ParsePreferredInputFormat(const char *preferred_format,
+                               DXGI_FORMAT *out_format) {
+  if (!preferred_format || !preferred_format[0] || !out_format) return false;
+  if (EqualsAsciiIgnoreCase(preferred_format, "YUYV") ||
+      EqualsAsciiIgnoreCase(preferred_format, "YUY2")) {
+    *out_format = DXGI_FORMAT_YUY2;
+    return true;
+  }
+  if (EqualsAsciiIgnoreCase(preferred_format, "NV12")) {
+    *out_format = DXGI_FORMAT_NV12;
+    return true;
+  }
+  return false;
+}
+
+const char *InputFormatName(DXGI_FORMAT format) {
+  if (format == DXGI_FORMAT_YUY2) return "YUY2";
+  if (format == DXGI_FORMAT_NV12) return "NV12";
+  return "UNKNOWN";
+}
 
 void SetError(char *out, uint32_t capacity, const char *message) {
   if (!out || capacity == 0) return;
@@ -87,10 +128,21 @@ struct Capture {
   UINT height = 0;
   UINT fps = 0;
   DXGI_FORMAT input_format = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT requested_input_format = DXGI_FORMAT_UNKNOWN;
   // -1 = Auto (MF metadata), 0 = BT.601, 1 = BT.709.
   int32_t requested_color_matrix = -1;
   // -1 = Auto (MF metadata), 0 = Partial (16-235), 1 = Full (0-255).
   int32_t requested_color_range = -1;
+  HRESULT mf_matrix_hr = E_POINTER;
+  UINT32 mf_matrix_value = MFVideoTransferMatrix_Unknown;
+  HRESULT mf_range_hr = E_POINTER;
+  UINT32 mf_range_value = MFNominalRange_Unknown;
+  UINT resolved_matrix = 1;
+  D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE resolved_range =
+      D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
+  UINT output_rgb_range = 0;
+  int32_t matrix_source = kColorSourceFallback;
+  int32_t range_source = kColorSourceFallback;
   bool supports_yuy2 = false;
   bool supports_nv12 = false;
   CaptureMode mode = kModePending;
@@ -222,49 +274,64 @@ bool CreateDeviceForAdapterLuid(int64_t adapter_luid, Capture *capture,
 void SetVideoProcessorInputColorSpace(Capture *capture,
                                        IMFMediaType *media_type) {
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
-  // Explicit UI overrides win. Auto honors MF matrix/range metadata;
-  // the matrix defaults to BT.709 when its metadata is absent.
+
+  UINT32 yuv_matrix = MFVideoTransferMatrix_Unknown;
+  capture->mf_matrix_hr = media_type
+      ? media_type->GetUINT32(MF_MT_YUV_MATRIX, &yuv_matrix)
+      : E_POINTER;
+  capture->mf_matrix_value = SUCCEEDED(capture->mf_matrix_hr)
+      ? yuv_matrix : MFVideoTransferMatrix_Unknown;
+
+  // The D3D11 video processor exposes only BT.601 and BT.709 YCbCr matrix
+  // choices. Preserve unknown/unsupported MF values in diagnostics and use
+  // the existing deterministic BT.709 fallback rather than mislabeling them.
   if (capture->requested_color_matrix == 0) {
-    input_color_space.YCbCr_Matrix = 0;
+    capture->resolved_matrix = 0;
+    capture->matrix_source = kColorSourceOverride;
   } else if (capture->requested_color_matrix == 1) {
-    input_color_space.YCbCr_Matrix = 1;
+    capture->resolved_matrix = 1;
+    capture->matrix_source = kColorSourceOverride;
+  } else if (SUCCEEDED(capture->mf_matrix_hr) &&
+             capture->mf_matrix_value == MFVideoTransferMatrix_BT601) {
+    capture->resolved_matrix = 0;
+    capture->matrix_source = kColorSourceMediaFoundation;
+  } else if (SUCCEEDED(capture->mf_matrix_hr) &&
+             capture->mf_matrix_value == MFVideoTransferMatrix_BT709) {
+    capture->resolved_matrix = 1;
+    capture->matrix_source = kColorSourceMediaFoundation;
   } else {
-    UINT32 yuv_matrix = MFVideoTransferMatrix_Unknown;
-    if (media_type &&
-        SUCCEEDED(media_type->GetUINT32(MF_MT_YUV_MATRIX, &yuv_matrix))) {
-      input_color_space.YCbCr_Matrix =
-          yuv_matrix == MFVideoTransferMatrix_BT601 ? 0 : 1;
-    } else {
-      // Auto mode: honor MF metadata when present; use BT.709 when absent.
-      input_color_space.YCbCr_Matrix = 1;
-    }
+    capture->resolved_matrix = 1;
+    capture->matrix_source = kColorSourceFallback;
   }
+  input_color_space.YCbCr_Matrix = capture->resolved_matrix;
+
+  UINT32 nominal_range = MFNominalRange_Unknown;
+  capture->mf_range_hr = media_type
+      ? media_type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &nominal_range)
+      : E_POINTER;
+  capture->mf_range_value = SUCCEEDED(capture->mf_range_hr)
+      ? nominal_range : MFNominalRange_Unknown;
 
   if (capture->requested_color_range == 0) {
-    input_color_space.Nominal_Range =
-        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    capture->resolved_range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    capture->range_source = kColorSourceOverride;
   } else if (capture->requested_color_range == 1) {
-    input_color_space.Nominal_Range =
-        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    capture->resolved_range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    capture->range_source = kColorSourceOverride;
+  } else if (SUCCEEDED(capture->mf_range_hr) &&
+             capture->mf_range_value == MFNominalRange_16_235) {
+    capture->resolved_range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    capture->range_source = kColorSourceMediaFoundation;
+  } else if (SUCCEEDED(capture->mf_range_hr) &&
+             capture->mf_range_value == MFNominalRange_0_255) {
+    capture->resolved_range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    capture->range_source = kColorSourceMediaFoundation;
   } else {
-    UINT32 nominal_range = MFNominalRange_Unknown;
-    if (media_type &&
-        SUCCEEDED(media_type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &nominal_range))) {
-      if (nominal_range == MFNominalRange_16_235) {
-        input_color_space.Nominal_Range =
-            D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-      } else if (nominal_range == MFNominalRange_0_255) {
-        input_color_space.Nominal_Range =
-            D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
-      } else {
-        input_color_space.Nominal_Range =
-            D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
-      }
-    } else {
-      input_color_space.Nominal_Range =
-          D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
-    }
+    capture->resolved_range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED;
+    capture->range_source = kColorSourceFallback;
   }
+  input_color_space.Nominal_Range = capture->resolved_range;
+
   capture->video_context->VideoProcessorSetStreamColorSpace(
       capture->processor.Get(), 0, &input_color_space);
 }
@@ -302,15 +369,21 @@ bool CreateVideoProcessor(Capture *capture, char *error,
   capture->supports_nv12 =
       SUCCEEDED(hr) &&
       (nv12_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT);
-  if (!capture->supports_yuy2 && !capture->supports_nv12) {
+  if (capture->input_format == DXGI_FORMAT_YUY2 && !capture->supports_yuy2) {
     SetError(error, error_capacity,
-             "D3D11 video processor supports neither YUY2 nor NV12 input");
+             "D3D11 video processor does not support the selected YUY2 input format");
     return false;
   }
-  if (capture->input_format == DXGI_FORMAT_YUY2 && !capture->supports_yuy2) {
-    capture->input_format = DXGI_FORMAT_NV12;
-  } else if (capture->input_format == DXGI_FORMAT_NV12 && !capture->supports_nv12) {
-    capture->input_format = DXGI_FORMAT_YUY2;
+  if (capture->input_format == DXGI_FORMAT_NV12 && !capture->supports_nv12) {
+    SetError(error, error_capacity,
+             "D3D11 video processor does not support the selected NV12 input format");
+    return false;
+  }
+  if (capture->input_format != DXGI_FORMAT_YUY2 &&
+      capture->input_format != DXGI_FORMAT_NV12) {
+    SetError(error, error_capacity,
+             "D3D11 capture received an unsupported selected input format");
+    return false;
   }
 
   UINT output_support = 0;
@@ -330,6 +403,7 @@ bool CreateVideoProcessor(Capture *capture, char *error,
 
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE output_color_space{};
   output_color_space.RGB_Range = 0;
+  capture->output_rgb_range = output_color_space.RGB_Range;
   capture->video_context->VideoProcessorSetOutputColorSpace(
       capture->processor.Get(), &output_color_space);
 
@@ -629,6 +703,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     int64_t adapter_luid, const char *preferred_format, int32_t color_matrix,
     int32_t color_range, void **out_handle, char *error, uint32_t error_capacity) {
   if (!out_handle || !camera_symbolic_link || !camera_symbolic_link[0] ||
+      !preferred_format || !preferred_format[0] ||
       width == 0 || height == 0 || fps == 0 ||
       (color_matrix != -1 && color_matrix != 0 && color_matrix != 1) ||
       (color_range != -1 && color_range != 0 && color_range != 1)) {
@@ -636,6 +711,17 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     return -1;
   }
   *out_handle = nullptr;
+
+  DXGI_FORMAT requested_input_format = DXGI_FORMAT_UNKNOWN;
+  if (!ParsePreferredInputFormat(preferred_format, &requested_input_format)) {
+    char message[384] = {};
+    _snprintf_s(message, sizeof(message), _TRUNCATE,
+                "D3D11 UVC backend does not support selected pixel format '%s'; "
+                "GPU conversion supports YUYV/YUY2 and NV12. Use the CPU/RGBA path.",
+                preferred_format);
+    SetError(error, error_capacity, message);
+    return -1;
+  }
   auto handle = new (std::nothrow) UvcD3D11CaptureHandle();
   if (!handle) {
     SetError(error, error_capacity, "Out of memory creating UVC D3D11 capture");
@@ -645,6 +731,7 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   c.width = width;
   c.height = height;
   c.fps = fps;
+  c.requested_input_format = requested_input_format;
   c.requested_color_matrix = color_matrix;
   c.requested_color_range = color_range;
 
@@ -938,29 +1025,33 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
 
   const bool native_yuy2_found = camera_yuy2_type.Get() != nullptr;
   const bool native_nv12_found = camera_nv12_type.Get() != nullptr;
+  const bool requested_yuy2 = c.requested_input_format == DXGI_FORMAT_YUY2;
+  ComPtr<IMFMediaType> selected_native_type =
+      requested_yuy2 ? camera_yuy2_type : camera_nv12_type;
 
-  if (!native_yuy2_found && !native_nv12_found) {
+  if (!selected_native_type) {
     char message[1400] = {};
     _snprintf_s(message, sizeof(message), _TRUNCATE,
-                "No native YUY2/NV12 mode matches %ux%u@%u; scanned=%u size_rate_matches=%u interlace_rejected=%u YUY2_FOURCC=%u NV12_FOURCC=%u YUY2_GUID_mismatch=%u NV12_GUID_mismatch=%u first_match=%s modes=%s",
-                width, height, fps, native_type_count, size_rate_match_count,
-                interlace_rejected_count, yuy2_fourcc_count, nv12_fourcc_count,
-                yuy2_guid_mismatch_count, nv12_guid_mismatch_count,
-                first_geometry_match.empty() ? "(none)" : first_geometry_match.c_str(),
-                native_mode_summary.empty() ? "(no readable video modes)" : native_mode_summary.c_str());
+                "Selected UVC format %s has no native MF mode matching %ux%u@%u; "
+                "available GPU formats: YUY2=%u NV12=%u; modes=%s",
+                InputFormatName(c.requested_input_format), width, height, fps,
+                native_yuy2_found ? 1 : 0, native_nv12_found ? 1 : 0,
+                native_mode_summary.empty() ? "(none)" : native_mode_summary.c_str());
     SetError(error, error_capacity, message);
     uvc_d3d11_close(handle);
     return -1;
   }
 
-  c.input_format = camera_yuy2_type ? DXGI_FORMAT_YUY2 : DXGI_FORMAT_NV12;
-  handle->negotiated_type = camera_yuy2_type
-      ? camera_yuy2_type : camera_nv12_type;
+  // Do not silently substitute NV12 for a selected YUYV mode (or vice versa).
+  // The CPU/RGBA fallback will reopen the exact user-selected format if this
+  // selected subtype cannot be consumed by the D3D11 path.
+  c.input_format = c.requested_input_format;
+  handle->negotiated_type = selected_native_type;
   hr = c.reader->SetCurrentMediaType(
       static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr,
       handle->negotiated_type.Get());
   if (FAILED(hr)) {
-    SetHrError(error, error_capacity, "Restore preferred MF media type", hr);
+    SetHrError(error, error_capacity, "Select requested MF media type", hr);
     uvc_d3d11_close(handle);
     return -1;
   }
@@ -970,18 +1061,13 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     return -1;
   }
 
-  // The video processor may support only one of the negotiated input formats.
-  if (c.input_format == DXGI_FORMAT_NV12 && handle->nv12_type) {
-    handle->negotiated_type = handle->nv12_type;
-  } else if (handle->yuy2_type) {
-    c.input_format = DXGI_FORMAT_YUY2;
-    handle->negotiated_type = handle->yuy2_type;
-  }
+  // Re-apply the exact selected media type after processor creation. The
+  // D3D11 path never changes the user's selected YUYV/NV12 mode implicitly.
   hr = c.reader->SetCurrentMediaType(
       static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr,
       handle->negotiated_type.Get());
   if (FAILED(hr)) {
-    SetHrError(error, error_capacity, "Select GPU-compatible MF media type", hr);
+    SetHrError(error, error_capacity, "Select requested GPU-compatible MF media type", hr);
     uvc_d3d11_close(handle);
     return -1;
   }
@@ -1001,14 +1087,15 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   };
   record_probe_state("before_probe");
 
-  // Probe actual DXGI-backed samples for both native formats before choosing
-  // a CPU-backed sample. This is the requested Direct > YUY2 > NV12 priority.
+  // Probe an actual DXGI-backed sample for the exact user-selected native
+  // format before falling back to a CPU-backed sample of that same subtype.
   const struct Probe { ComPtr<IMFMediaType> *type; DXGI_FORMAT format; bool supported; } probes[] = {
       {&camera_yuy2_type, DXGI_FORMAT_YUY2, c.supports_yuy2},
       {&camera_nv12_type, DXGI_FORMAT_NV12, c.supports_nv12},
   };
   for (const auto &probe : probes) {
-    if (!probe.type->Get() || !probe.supported) continue;
+    if (probe.format != c.requested_input_format ||
+        !probe.type->Get() || !probe.supported) continue;
     record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "before_yuy2" : "before_nv12");
     c.reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
     hr = c.reader->SetCurrentMediaType(
@@ -1042,51 +1129,21 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
   }
 
   if (!handle->first_frame_scheduled) {
-    // Prefer the independently retained native candidates. As a defensive
-    // recovery, the initially selected negotiated type is also a valid
-    // candidate if a driver/Source Reader has caused one candidate slot to
-    // become empty during probing.
-    if (!camera_yuy2_type && handle->negotiated_type) {
-      GUID selected_subtype{};
-      if (SUCCEEDED(handle->negotiated_type->GetGUID(MF_MT_SUBTYPE, &selected_subtype)) &&
-          selected_subtype == MFVideoFormat_YUY2) {
-        camera_yuy2_type = handle->negotiated_type;
-      }
-    }
-    if (!camera_nv12_type && handle->negotiated_type) {
-      GUID selected_subtype{};
-      if (SUCCEEDED(handle->negotiated_type->GetGUID(MF_MT_SUBTYPE, &selected_subtype)) &&
-          selected_subtype == MFVideoFormat_NV12) {
-        camera_nv12_type = handle->negotiated_type;
-      }
-    }
+    const bool requested_yuy2 = c.requested_input_format == DXGI_FORMAT_YUY2;
+    ComPtr<IMFMediaType> &requested_type =
+        requested_yuy2 ? camera_yuy2_type : camera_nv12_type;
+    const bool camera_has_requested_type = requested_type.Get() != nullptr;
+    const bool processor_supports_requested_type = requested_yuy2
+        ? c.supports_yuy2 : c.supports_nv12;
 
-    const bool camera_yuy2_now = camera_yuy2_type.Get() != nullptr;
-    const bool camera_nv12_now = camera_nv12_type.Get() != nullptr;
-    const bool common_yuy2 = camera_yuy2_now && c.supports_yuy2;
-    const bool common_nv12 = camera_nv12_now && c.supports_nv12;
-
-    if (common_yuy2) {
-      c.input_format = DXGI_FORMAT_YUY2;
-      handle->negotiated_type = camera_yuy2_type;
-    } else if (common_nv12) {
-      c.input_format = DXGI_FORMAT_NV12;
-      handle->negotiated_type = camera_nv12_type;
-    } else {
+    if (!camera_has_requested_type || !processor_supports_requested_type) {
       char message[4096] = {};
       _snprintf_s(message, sizeof(message), _TRUNCATE,
-                  "No common camera/GPU input format for %ux%u@%u: "
-                  "camera_candidates_at_enum[YUY2=%u,NV12=%u] "
-                  "camera_candidates_at_fallback[YUY2=%u,NV12=%u] "
-                  "D3D11[YUY2=%u,NV12=%u] first_frame_scheduled=%u "
-                  "input_format=%u negotiated_type=%p; native modes: %s",
-                  width, height, fps,
+                  "No common camera/GPU input format for selected %s at %ux%u@%u: "
+                  "camera[YUY2=%u,NV12=%u] D3D11[YUY2=%u,NV12=%u]; native modes: %s",
+                  InputFormatName(c.requested_input_format), width, height, fps,
                   native_yuy2_found ? 1 : 0, native_nv12_found ? 1 : 0,
-                  camera_yuy2_now ? 1 : 0, camera_nv12_now ? 1 : 0,
                   c.supports_yuy2 ? 1 : 0, c.supports_nv12 ? 1 : 0,
-                  handle->first_frame_scheduled ? 1 : 0,
-                  static_cast<unsigned>(c.input_format),
-                  handle->negotiated_type.Get(),
                   native_mode_summary.empty() ? "(none)" : native_mode_summary.c_str());
       size_t message_len = strlen(message);
       if (message_len < sizeof(message) - 1) {
@@ -1097,12 +1154,15 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       uvc_d3d11_close(handle);
       return -1;
     }
+
+    c.input_format = c.requested_input_format;
+    handle->negotiated_type = requested_type;
     c.reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
     hr = c.reader->SetCurrentMediaType(
         static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr,
         handle->negotiated_type.Get());
     if (FAILED(hr)) {
-      SetHrError(error, error_capacity, "Select GPU upload media type", hr);
+      SetHrError(error, error_capacity, "Select requested GPU-upload media type", hr);
       uvc_d3d11_close(handle);
       return -1;
     }
@@ -1120,6 +1180,8 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
     return -1;
   }
   GUID actual_subtype{};
+  const GUID &expected_subtype = c.requested_input_format == DXGI_FORMAT_YUY2
+      ? MFVideoFormat_YUY2 : MFVideoFormat_NV12;
   UINT32 actual_width = 0;
   UINT32 actual_height = 0;
   UINT32 actual_rate_num = 0;
@@ -1133,13 +1195,13 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       actual_width != width || actual_height != height ||
       static_cast<uint64_t>(actual_rate_num) !=
           static_cast<uint64_t>(fps) * actual_rate_den ||
-      (actual_subtype != MFVideoFormat_YUY2 &&
-       actual_subtype != MFVideoFormat_NV12)) {
+      actual_subtype != expected_subtype) {
     char message[512] = {};
     _snprintf_s(message, sizeof(message), _TRUNCATE,
-                "Source Reader negotiated an unexpected output type: subtype=%08X %ux%u %u/%u; requested %ux%u@%u",
+                "Source Reader negotiated an unexpected output type: subtype=%08X %ux%u %u/%u; requested %s %ux%u@%u",
                 actual_subtype.Data1, actual_width, actual_height,
-                actual_rate_num, actual_rate_den, width, height, fps);
+                actual_rate_num, actual_rate_den,
+                InputFormatName(c.requested_input_format), width, height, fps);
     SetError(error, error_capacity, message);
     uvc_d3d11_close(handle);
     return -1;
@@ -1359,6 +1421,45 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_get_input_format(void *opaque
   const auto *handle = static_cast<const UvcD3D11CaptureHandle *>(opaque);
   if (handle->capture.input_format == DXGI_FORMAT_YUY2) return 1;
   if (handle->capture.input_format == DXGI_FORMAT_NV12) return 2;
+  return 0;
+}
+
+extern "C" __declspec(dllexport) int32_t uvc_d3d11_get_color_info(
+    void *opaque, char *out_info, uint32_t out_capacity) {
+  if (!opaque || !out_info || out_capacity == 0) return -1;
+  const Capture &c = static_cast<const UvcD3D11CaptureHandle *>(opaque)->capture;
+
+  const char *requested_matrix = c.requested_color_matrix == 0 ? "BT601"
+      : c.requested_color_matrix == 1 ? "BT709" : "AUTO";
+  const char *matrix_source = c.matrix_source == kColorSourceOverride
+      ? "UI_OVERRIDE"
+      : c.matrix_source == kColorSourceMediaFoundation
+          ? "MF_METADATA" : "BT709_FALLBACK";
+  const char *resolved_matrix = c.resolved_matrix == 0 ? "BT601" : "BT709";
+
+  const char *requested_range = c.requested_color_range == 0 ? "PARTIAL"
+      : c.requested_color_range == 1 ? "FULL" : "AUTO";
+  const char *range_source = c.range_source == kColorSourceOverride
+      ? "UI_OVERRIDE"
+      : c.range_source == kColorSourceMediaFoundation
+          ? "MF_METADATA" : "UNDEFINED_FALLBACK";
+  const char *resolved_range =
+      c.resolved_range == D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235
+          ? "16-235"
+          : c.resolved_range == D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+              ? "0-255" : "UNDEFINED";
+  const char *output_range = c.output_rgb_range == 0 ? "0-255"
+      : c.output_rgb_range == 1 ? "16-235" : "UNKNOWN";
+
+  _snprintf_s(out_info, out_capacity, _TRUNCATE,
+              "matrix{requested=%s,mf_hr=0x%08X,mf_value=%u,resolved=%s,source=%s}; "
+              "range{requested=%s,mf_hr=0x%08X,mf_value=%u,resolved=%s,source=%s}; "
+              "output_rgb_range=%u(%s)",
+              requested_matrix, static_cast<unsigned int>(c.mf_matrix_hr),
+              c.mf_matrix_value, resolved_matrix, matrix_source,
+              requested_range, static_cast<unsigned int>(c.mf_range_hr),
+              c.mf_range_value, resolved_range, range_source,
+              c.output_rgb_range, output_range);
   return 0;
 }
 

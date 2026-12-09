@@ -408,6 +408,11 @@ extern "C" {
     ) -> i32;
     fn uvc_d3d11_get_mode(handle: *mut c_void) -> i32;
     fn uvc_d3d11_get_input_format(handle: *mut c_void) -> i32;
+    fn uvc_d3d11_get_color_info(
+        handle: *mut c_void,
+        out_info: *mut c_char,
+        out_capacity: u32,
+    ) -> i32;
     fn uvc_d3d11_close(handle: *mut c_void);
 }
 
@@ -2189,6 +2194,23 @@ fn local_uvc_start_d3d11_inner(
                 return;
             }
             log::info!("[UVC-GPU] Media Foundation/D3D11 capture initialized successfully");
+            let mut color_info = [0i8; 1024];
+            let color_info_result = unsafe {
+                uvc_d3d11_get_color_info(
+                    raw_handle,
+                    color_info.as_mut_ptr(),
+                    color_info.len() as u32,
+                )
+            };
+            if color_info_result == 0 {
+                let info = unsafe { CStr::from_ptr(color_info.as_ptr()) }
+                    .to_string_lossy();
+                log::info!("[UVC-GPU] Final color conversion: {info}");
+            } else {
+                log::warn!(
+                    "[UVC-GPU] Failed to query final color conversion parameters: status={color_info_result}"
+                );
+            }
 
             // The native handle is created, used and destroyed on this capture
             // thread so COM apartment ownership remains consistent.

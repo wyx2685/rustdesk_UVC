@@ -3500,9 +3500,16 @@ class _SubmenuButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!enabled) {
+      return MenuButton(
+        key: key,
+        ffi: ffi,
+        onPressed: null,
+        child: child,
+      );
+    }
     return SubmenuButton(
       key: key,
-      enabled: enabled,
       child: child,
       menuChildren:
           menuChildren.map((e) => _buildPointerTrackWidget(e, ffi)).toList(),

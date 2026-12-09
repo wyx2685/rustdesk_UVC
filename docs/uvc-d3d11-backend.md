@@ -39,13 +39,14 @@ VID/PID exception.
 The Windows UVC toolbar menu exposes three controls:
 
 - **Color Space**
-  - **Auto**: use `MF_MT_YUV_MATRIX` when Media Foundation provides it;
-    default to BT.709 when the attribute is absent.
+  - **Auto**: use recognized BT.601/BT.709 values from `MF_MT_YUV_MATRIX`;
+    default to BT.709 when the attribute is missing or contains an unsupported value.
   - **BT.601** and **BT.709**: explicitly select the D3D11 Video Processor
     YCbCr matrix.
 - **Color Range**
-  - **Auto**: use `MF_MT_VIDEO_NOMINAL_RANGE` when Media Foundation provides
-    it; retain the existing undefined-range behavior when it does not.
+  - **Auto**: use recognized 16-235/0-255 values from
+    `MF_MT_VIDEO_NOMINAL_RANGE`; retain undefined range when the attribute is
+    missing or contains an unsupported value.
   - **Partial**: explicitly select the 16-235 nominal range.
   - **Full**: explicitly select the 0-255 nominal range.
 - **Prefer hardware acceleration (D3D11)**: enabled by default. When enabled,
@@ -64,12 +65,13 @@ is compiled into the native backend.
 
 ## Runtime selection policy
 
-For the selected resolution and frame rate, choose the best working path in this order:
+For the selected resolution, frame rate, and pixel format, the D3D11 path must honor the exact selected subtype:
 
-1. **MF D3D11 surface path**: create a D3D11 device on the same adapter as Flutter's GPU texture renderer; provide an IMFDXGIDeviceManager to the Source Reader; request the native YUY2/NV12 media type; accept this path only when the returned sample actually exposes an IMFDXGIBuffer / ID3D11Texture2D and it can be consumed by the D3D11 video processor.
-2. **YUY2 CPU-sample → GPU upload**: request the exact YUY2 mode, copy the locked MF sample into a D3D11 YUY2 input texture, then convert on GPU.
-3. **NV12 CPU-sample → GPU upload**: request the exact NV12 mode, upload to a D3D11 NV12 input texture, then convert on GPU.
-4. **Existing CPU fallback**: retain Nokhwa's existing MJPEG/YUYV/NV12-to-RGBA path and PixelBuffer renderer if GPU initialization, format negotiation, sample access, video-processor conversion, or output submission fails.
+1. **MF D3D11 surface path**: for a selected YUYV/YUY2 or NV12 mode, create a D3D11 device on the same adapter as Flutter's GPU texture renderer; provide an IMFDXGIDeviceManager to the Source Reader; request that exact native media type; accept this path only when the returned sample actually exposes an IMFDXGIBuffer / ID3D11Texture2D and it can be consumed by the D3D11 video processor.
+2. **Selected-format CPU-sample → GPU upload**: if the direct surface is unavailable, upload a CPU-backed sample of the same selected YUY2 or NV12 subtype and convert it on the GPU.
+3. **Existing CPU fallback**: selected MJPEG, RAWRGB, unsupported formats, or any D3D11 initialization/negotiation/sample/conversion failure use the existing Nokhwa/RGBA path.
+
+Never silently substitute NV12 for a selected YUYV/YUY2 mode or vice versa. The D3D11 backend currently supports only YUYV/YUY2 and NV12 input; other enumerated formats remain available through the existing CPU/RGBA backend.
 
 P010 is not preferred in the first implementation. It may be added later as an explicit 10-bit GPU input path after the YUY2/NV12 paths are stable. Never silently treat P010 as NV12.
 
@@ -133,10 +135,12 @@ Normal preview must not read GPU frames back to CPU. Screenshot and recording ar
 At startup log:
 
 - selected camera symbolic link / friendly name;
-- requested and negotiated subtype, dimensions and frame rate;
+- requested pixel format and exact negotiated subtype, dimensions and frame rate;
 - Flutter adapter LUID and selected D3D11 adapter;
 - whether the sample is an actual DXGI surface;
 - selected mode: D3D11_DIRECT, GPU_UPLOAD_YUY2, GPU_UPLOAD_NV12, or CPU_RGBA_FALLBACK;
+- raw `MF_MT_YUV_MATRIX` / `MF_MT_VIDEO_NOMINAL_RANGE` HRESULTs and values;
+- resolved Video Processor input matrix/range, override/metadata/fallback source, and output RGB range;
 - video-processor format support and every fallback reason;
 - runtime submitted FPS, native read/poll duration, and Flutter texture submission duration.
 
