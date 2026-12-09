@@ -110,9 +110,7 @@ struct Capture {
   ComPtr<IMFSample> pending_sample;
   ComPtr<ID3D11VideoProcessorInputView> pending_input_view;
   bool output_gpu_pending = false;
-  bool output_ready = false;
   bool has_output = false;
-  bool output_completion_failed = false;
   ULONGLONG query_started_tick_ms = 0;
 
   UvcD3D11RuntimeStats stats{};
@@ -386,7 +384,7 @@ bool CreateInputView(Capture *capture, ID3D11Texture2D *texture,
 bool ConvertToOutput(Capture *capture,
                      ID3D11VideoProcessorInputView *input_view,
                      char *error, uint32_t error_capacity) {
-  if (capture->output_gpu_pending || capture->output_ready) {
+  if (capture->output_gpu_pending) {
     SetError(error, error_capacity, "UVC BGRA output is still in use");
     return false;
   }
@@ -407,7 +405,6 @@ bool ConvertToOutput(Capture *capture,
   capture->query_started_tick_ms = GetTickCount64();
   capture->context->Flush();
   capture->output_gpu_pending = true;
-  capture->output_ready = false;
   capture->has_output = false;
   ++capture->stats.blits_submitted;
   return true;
@@ -1016,10 +1013,6 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_open(
       record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "yuy2_direct_ok" : "nv12_direct_ok");
       break;
     }
-    if (c.output_completion_failed) {
-      uvc_d3d11_close(handle);
-      return -1;
-    }
     record_probe_state(probe.format == DXGI_FORMAT_YUY2 ? "after_yuy2_direct_fail" : "after_nv12_direct_fail");
   }
 
@@ -1160,13 +1153,11 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
       return 0;
     }
     if (FAILED(query_hr)) {
-      c.output_completion_failed = true;
       SetHrError(error, error_capacity,
                  "GetData(UVC BGRA output completion)", query_hr);
       return -1;
     }
     c.output_gpu_pending = false;
-    c.output_ready = true;
     const ULONGLONG now = GetTickCount64();
     const uint64_t query_latency_ms =
         now >= c.query_started_tick_ms ? now - c.query_started_tick_ms : 0;
@@ -1179,10 +1170,6 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
     // any DXGI-backed MF sample can now be released safely.
     c.pending_sample.Reset();
     c.pending_input_view.Reset();
-  }
-
-  if (c.output_ready) {
-    c.output_ready = false;
     c.has_output = true;
     ++c.stats.outputs_handed_out;
     *out_texture = c.output_texture.Get();
@@ -1243,7 +1230,6 @@ extern "C" __declspec(dllexport) int32_t uvc_d3d11_read(
   if (timestamp > 0) c.last_sample_timestamp = timestamp;
 
   if (!TryDirectSample(&c, sample.Get(), error, error_capacity)) {
-    if (c.output_completion_failed) return -1;
     if (!UploadCpuSample(&c, sample.Get(), handle->negotiated_type.Get(),
                          error, error_capacity)) {
       return -1;
