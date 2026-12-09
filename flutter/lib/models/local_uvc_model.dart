@@ -216,7 +216,8 @@ class LocalUvcPreviewModel extends ChangeNotifier {
       colorMatrix = UvcColorMatrix.fromKey(saved['color_matrix']);
       colorRange = UvcColorRange.fromKey(saved['color_range']);
       // Preserve the current D3D11-first behavior for existing preferences.
-      preferHardwareAcceleration = saved['prefer_hardware_acceleration'] != false;
+      preferHardwareAcceleration =
+          saved['prefer_hardware_acceleration'] != false;
       await refresh();
       final savedId = saved['device_id'] as String?;
       var matches = savedId == null || savedId.isEmpty

@@ -3203,7 +3203,7 @@ class _LocalUvcMenu extends StatelessWidget {
             if (isWindows) {
               items.add(_SubmenuButton(
                 ffi: ffi,
-                child: Text('Color Space: ${model.colorMatrix.label}'),
+                child: Text('Color Space (D3D11): ${model.colorMatrix.label}'),
                 menuChildren: [
                   for (final matrix in UvcColorMatrix.values)
                     MenuButton(
@@ -3220,7 +3220,7 @@ class _LocalUvcMenu extends StatelessWidget {
 
               items.add(_SubmenuButton(
                 ffi: ffi,
-                child: Text('Color Range: ${model.colorRange.label}'),
+                child: Text('Color Range (D3D11): ${model.colorRange.label}'),
                 menuChildren: [
                   for (final range in UvcColorRange.values)
                     MenuButton(
