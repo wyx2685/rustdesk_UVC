@@ -585,6 +585,7 @@ class LocalUvcPreviewModel extends ChangeNotifier {
           height: chosenFormat.height,
           fps: chosenFormat.fps,
           pixelFormat: chosenFormat.pixelFormat,
+          colorMatrix: colorMatrix.nativeValue,
           texturePtr: ptr,
           owner: sessionId,
         );
